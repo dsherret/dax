@@ -1,6 +1,7 @@
 import { Path } from "@david/path";
 import { type Delay, delayToMs, type WriteFileOptions } from "@david/shell";
 import { symbols } from "@david/shell/internal";
+import process from "node:process";
 import { filterEmptyRecordValues, formatMillis, getFileNameFromUrl, TimeoutError } from "./common.ts";
 import type { ProgressBar } from "./console/mod.ts";
 
@@ -63,6 +64,18 @@ export interface ProgressEvent {
 
 /** @internal */
 export const withProgressBarFactorySymbol: unique symbol = Symbol();
+
+let pipeToResolvedPath!: (
+  response: RequestResponse,
+  filePath: Path,
+  options: WriteFileOptions | undefined,
+) => Promise<Path>;
+let pipeToPathWithBaseDir!: (
+  response: RequestResponse,
+  filePathOrOptions: string | URL | Path | WriteFileOptions | undefined,
+  maybeOptions: WriteFileOptions | undefined,
+  baseDir: Path,
+) => Promise<Path>;
 
 /**
  * Builder API for downloading files.
@@ -134,26 +147,65 @@ export class RequestBuilder implements PromiseLike<RequestResponse> {
 
   [symbols.readable](): ReadableStream<Uint8Array> {
     const self = this;
+    const cancelController = new AbortController();
     let streamReader: ReadableStreamDefaultReader<Uint8Array> | undefined;
     let response: RequestResponse | undefined;
     let wasCancelled = false;
-    let cancelledReason: unknown;
     return new ReadableStream({
       async start() {
-        response = await self.fetch();
-        const readable = response.readable;
-        if (wasCancelled) {
-          await readable.cancel(cancelledReason);
-        } else {
-          streamReader = readable.getReader();
+        try {
+          response = await self.#fetch(cancelController.signal);
+        } catch (err) {
+          if (wasCancelled) {
+            return;
+          }
+          throw err;
         }
+        if (wasCancelled) {
+          await response.cancelBody();
+          return;
+        }
+        if (response.response.body == null) {
+          return;
+        }
+        streamReader = response.readable.getReader();
       },
       async pull(controller) {
+        if (wasCancelled) {
+          try {
+            controller.close();
+          } catch {
+            // ignore
+          }
+          return;
+        }
+        if (streamReader == null) {
+          if (response?.signal?.aborted) {
+            controller.error(response.signal.reason);
+          } else {
+            controller.close();
+          }
+          return;
+        }
         try {
-          const { done, value } = await streamReader!.read();
+          const { done, value } = await streamReader.read();
+          if (wasCancelled) {
+            try {
+              controller.close();
+            } catch {
+              // ignore
+            }
+            return;
+          }
           if (done || value == null) {
+            try {
+              streamReader.releaseLock();
+            } catch {
+              // ignore
+            }
+            streamReader = undefined;
             if (response?.signal?.aborted) {
-              controller.error(response?.signal?.reason);
+              controller.error(response.signal.reason);
             } else {
               controller.close();
             }
@@ -167,6 +219,7 @@ export class RequestBuilder implements PromiseLike<RequestResponse> {
           } catch {
             // ignore
           }
+          streamReader = undefined;
           try {
             await response?.cancelBody();
           } catch {
@@ -177,11 +230,20 @@ export class RequestBuilder implements PromiseLike<RequestResponse> {
       },
       async cancel(reason?: any) {
         wasCancelled = true;
-        cancelledReason = reason;
+        if (response == null) {
+          cancelController.abort(reason);
+        }
+        const currentReader = streamReader;
+        streamReader = undefined;
         try {
-          if (streamReader != null) {
-            await streamReader.cancel(reason);
+          if (currentReader != null) {
+            await currentReader.cancel(reason);
           }
+        } catch {
+          // ignore
+        }
+        try {
+          currentReader?.releaseLock();
         } catch {
           // ignore
         }
@@ -203,12 +265,18 @@ export class RequestBuilder implements PromiseLike<RequestResponse> {
 
   /** Fetches and gets the response. */
   fetch(): Promise<RequestResponse> {
-    return this.#resolveStateForRequest().then(makeRequest).catch((err) => {
-      if (err instanceof TimeoutError) {
-        Error.captureStackTrace(err, TimeoutError);
-      }
-      return Promise.reject(err);
-    });
+    return this.#fetch();
+  }
+
+  #fetch(cancelSignal?: AbortSignal): Promise<RequestResponse> {
+    return this.#resolveStateForRequest()
+      .then((state) => makeRequest(state, cancelSignal))
+      .catch((err) => {
+        if (err instanceof TimeoutError) {
+          Error.captureStackTrace(err, TimeoutError);
+        }
+        return Promise.reject(err);
+      });
   }
 
   async #resolveStateForRequest(): Promise<RequestBuilderState> {
@@ -505,9 +573,22 @@ export class RequestBuilder implements PromiseLike<RequestResponse> {
     // a security issue.
     // Additionally, resolve the path immediately in case the user changes their cwd
     // while the response is being fetched.
-    const { filePath, options } = resolvePipeToPathParams(filePathOrOptions, maybeOptions, this.#state?.url);
+    const baseDir = new Path(process.cwd());
+    if ((this.#state?.beforeRequest?.length ?? 0) > 0) {
+      const { filePath, options } = parsePipeToPathArgs(filePathOrOptions, maybeOptions, baseDir);
+      options?.signal?.throwIfAborted();
+      const response = await this.fetch();
+      return await pipeToPathWithBaseDir(response, filePath, options, baseDir);
+    }
+    const { filePath, options } = resolvePipeToPathParams(
+      filePathOrOptions,
+      maybeOptions,
+      this.#state?.url,
+      baseDir,
+    );
+    options?.signal?.throwIfAborted();
     const response = await this.fetch();
-    return await response.pipeToPath(filePath, options);
+    return await pipeToResolvedPath(response, filePath, options);
   }
 
   /** Pipes the response body through the provided transform. */
@@ -522,16 +603,27 @@ export class RequestBuilder implements PromiseLike<RequestResponse> {
 
 interface RequestAbortController {
   controller: AbortController;
+  /** Whether clearTimeout releases an active timer or signal listener. */
+  hasCleanup?: boolean;
   /** Clears the timeout that may be set if there's a delay */
   clearTimeout(): void;
 }
 
 /** Response of making a request where the body can be read. */
 export class RequestResponse {
+  static {
+    pipeToResolvedPath = (response, filePath, options) => response.#pipeToResolvedPath(filePath, options);
+    pipeToPathWithBaseDir = (response, filePathOrOptions, maybeOptions, baseDir) =>
+      response.#pipeToPathWithBaseDir(filePathOrOptions, maybeOptions, baseDir);
+  }
+
   #response: Response;
   #downloadResponse: Response;
   #originalUrl: string;
   #abortController: RequestAbortController;
+  #readable: ReadableStream<Uint8Array> | undefined;
+  #cancelStream: ((reason?: unknown) => Promise<void>) | undefined;
+  #finishProgress: (() => void) | undefined;
 
   /** @internal */
   constructor(opts: {
@@ -546,79 +638,20 @@ export class RequestResponse {
     this.#response = opts.response;
     this.#abortController = opts.abortController;
     if (opts.response.body == null) {
+      opts.progressBar?.finish();
       opts.abortController.clearTimeout();
-    }
-
-    if (opts.progressBar != null || opts.onProgress.length > 0) {
-      const pb = opts.progressBar;
-      const onProgress = opts.onProgress;
-      const total = opts.contentLength;
-      this.#downloadResponse = new Response(
-        new ReadableStream({
-          async start(controller) {
-            const reader = opts.response.body?.getReader();
-            if (reader == null) {
-              return;
-            }
-            let loaded = 0;
-            let lockReleased = false;
-            try {
-              while (true) {
-                const { done, value } = await reader.read();
-                if (done || value == null) {
-                  break;
-                }
-                loaded += value.byteLength;
-                pb?.increment(value.byteLength);
-                if (onProgress.length > 0) {
-                  const event = { loaded, total };
-                  for (const callback of onProgress) {
-                    callback(event);
-                  }
-                }
-                controller.enqueue(value);
-              }
-              const signal = opts.abortController.controller.signal;
-              if (signal.aborted) {
-                controller.error(signal.reason);
-              } else {
-                controller.close();
-              }
-            } catch (err) {
-              // release the lock then cancel the upstream body so we don't leak it
-              try {
-                reader.releaseLock();
-                lockReleased = true;
-              } catch {
-                // ignore
-              }
-              try {
-                await opts.response.body?.cancel(err);
-              } catch {
-                // ignore
-              }
-              throw err;
-            } finally {
-              if (!lockReleased) {
-                try {
-                  reader.releaseLock();
-                } catch {
-                  // ignore
-                }
-              }
-              pb?.finish();
-            }
-          },
-          async cancel(reason) {
-            // propagate cancellation to the upstream response body
-            try {
-              await opts.response.body?.cancel(reason);
-            } catch {
-              // ignore
-            }
-          },
-        }),
-      );
+      this.#downloadResponse = opts.response;
+    } else if (opts.progressBar != null || opts.onProgress.length > 0) {
+      const tracked = createTrackedBodyStream({
+        upstreamBody: opts.response.body,
+        abortController: opts.abortController,
+        progressBar: opts.progressBar,
+        onProgress: opts.onProgress,
+        contentLength: opts.contentLength,
+      });
+      this.#cancelStream = tracked.cancel;
+      this.#finishProgress = tracked.finish;
+      this.#downloadResponse = new Response(tracked.stream, { headers: opts.response.headers });
     } else {
       this.#downloadResponse = opts.response;
     }
@@ -667,7 +700,9 @@ export class RequestResponse {
 
   /** Aborts  */
   abort(reason?: unknown) {
-    this.#abortController?.controller.abort(reason);
+    this.#abortController.controller.abort(reason);
+    this.#finishProgress?.();
+    this.#abortController.clearTimeout();
   }
 
   /**
@@ -680,11 +715,7 @@ export class RequestResponse {
    * body, call `cancelBody()` first to release the underlying resources.
    */
   throwIfNotOk(): void {
-    if (!this.ok) {
-      const statusText = this.statusText.trim();
-      const reason = statusText.length > 0 ? statusText : `status code ${this.status}`;
-      throw new Error(`Error making request to ${this.#originalUrl}: ${reason}`);
-    }
+    throwIfResponseNotOk(this.#response, this.#originalUrl);
   }
 
   /**
@@ -695,7 +726,7 @@ export class RequestResponse {
    */
   cancelBody(): Promise<void> {
     return this.#withReturnHandling(async () => {
-      await this.#response.body?.cancel();
+      await this.#cancelBodyInternal();
     });
   }
 
@@ -707,7 +738,7 @@ export class RequestResponse {
   arrayBuffer(): Promise<ArrayBuffer> {
     return this.#withReturnHandling(async () => {
       if (this.#response.status === 404) {
-        await this.#response.body?.cancel();
+        await this.#cancelBodyInternal();
         return undefined!;
       }
       return this.#downloadResponse.arrayBuffer();
@@ -722,7 +753,7 @@ export class RequestResponse {
   blob(): Promise<Blob> {
     return this.#withReturnHandling(async () => {
       if (this.#response.status === 404) {
-        await this.#response.body?.cancel();
+        await this.#cancelBodyInternal();
         return undefined!;
       }
       return await this.#downloadResponse.blob();
@@ -737,7 +768,7 @@ export class RequestResponse {
   formData(): Promise<FormData> {
     return this.#withReturnHandling(async () => {
       if (this.#response.status === 404) {
-        await this.#response.body?.cancel();
+        await this.#cancelBodyInternal();
         return undefined!;
       }
       return await this.#downloadResponse.formData();
@@ -752,7 +783,7 @@ export class RequestResponse {
   json<TResult = any>(): Promise<TResult> {
     return this.#withReturnHandling(async () => {
       if (this.#response.status === 404) {
-        await this.#response.body?.cancel();
+        await this.#cancelBodyInternal();
         return undefined as any;
       }
       return (await this.#downloadResponse.json()) as TResult;
@@ -770,7 +801,7 @@ export class RequestResponse {
         // most people don't need to bother with this and if they do, they will
         // need to opt-in with `noThrow()`. So just assert non-nullable
         // to make it easier to work with and highlight this behaviour in the jsdocs.
-        await this.#response.body?.cancel();
+        await this.#cancelBodyInternal();
         return undefined!;
       }
       return await this.#downloadResponse.text();
@@ -813,37 +844,63 @@ export class RequestResponse {
     filePathOrOptions?: string | URL | Path | WriteFileOptions,
     maybeOptions?: WriteFileOptions,
   ) {
-    // resolve the file path using the original url because it would be a security issue
-    // to allow the server to select which file path to save the file to if using the
-    // response url
-    const { filePath, options } = resolvePipeToPathParams(filePathOrOptions, maybeOptions, this.#originalUrl);
+    return await this.#pipeToPathWithBaseDir(filePathOrOptions, maybeOptions);
+  }
+
+  async #pipeToPathWithBaseDir(
+    filePathOrOptions?: string | URL | Path | WriteFileOptions,
+    maybeOptions?: WriteFileOptions,
+    baseDir?: Path,
+  ): Promise<Path> {
+    return await this.#withReturnHandling(async () => {
+      // resolve the file path using the original url because it would be a security issue
+      // to allow the server to select which file path to save the file to if using the
+      // response url
+      const { filePath, options } = resolvePipeToPathParams(
+        filePathOrOptions,
+        maybeOptions,
+        this.#originalUrl,
+        baseDir,
+      );
+      return await this.#writeBodyToPath(filePath, options);
+    });
+  }
+
+  async #pipeToResolvedPath(
+    filePath: Path,
+    options: WriteFileOptions | undefined,
+  ): Promise<Path> {
+    return await this.#withReturnHandling(() => this.#writeBodyToPath(filePath, options));
+  }
+
+  async #writeBodyToPath(
+    filePath: Path,
+    options: WriteFileOptions | undefined,
+  ): Promise<Path> {
+    const { signal, ...openOptions } = options ?? {};
+    signal?.throwIfAborted();
     const body = this.readable;
+    const file = await filePath.open({
+      write: true,
+      create: true,
+      truncate: !openOptions.append,
+      ...openOptions,
+    });
     try {
-      const file = await filePath.open({
-        write: true,
-        create: true,
-        truncate: true,
-        ...(options ?? {}),
+      await body.pipeTo(file.writable, {
+        preventClose: true,
+        signal,
       });
+      // Need to do this for node.js for some reason
+      // in order to fully flush to the file. Maybe
+      // it's a bug in node_shims
+      await file.writable.close();
+    } finally {
       try {
-        await body.pipeTo(file.writable, {
-          preventClose: true,
-        });
-        // Need to do this for node.js for some reason
-        // in order to fully flush to the file. Maybe
-        // it's a bug in node_shims
-        await file.writable.close();
-      } finally {
-        try {
-          file.close();
-        } catch {
-          // do nothing
-        }
-        this.#abortController?.clearTimeout();
+        file.close();
+      } catch {
+        // do nothing
       }
-    } catch (err) {
-      await this.#response.body?.cancel();
-      throw err;
     }
 
     return filePath;
@@ -858,11 +915,37 @@ export class RequestResponse {
   }
 
   get readable(): ReadableStream<Uint8Array> {
+    if (this.#readable != null) {
+      return this.#readable;
+    }
     const body = this.#downloadResponse.body;
     if (body == null) {
       throw new Error("Response had no body.");
     }
+    // when no progress wrapper is active, wrap the stream if a timeout or signal
+    // cleanup is registered so consuming readable/pipeThrough releases it on end/cancel
+    if (this.#downloadResponse === this.#response && this.#abortController.hasCleanup) {
+      const tracked = createTrackedBodyStream({
+        upstreamBody: body,
+        abortController: this.#abortController,
+        progressBar: undefined,
+        onProgress: [],
+        contentLength: undefined,
+      });
+      this.#readable = tracked.stream;
+      this.#cancelStream = tracked.cancel;
+      return this.#readable;
+    }
+    this.#readable = body;
     return body;
+  }
+
+  async #cancelBodyInternal(reason?: unknown): Promise<void> {
+    if (this.#cancelStream != null) {
+      await this.#cancelStream(reason);
+    } else {
+      await this.#response.body?.cancel(reason);
+    }
   }
 
   async #withReturnHandling<T>(action: () => Promise<T>): Promise<T> {
@@ -880,18 +963,19 @@ export class RequestResponse {
       // body that's already been consumed/cancelled, and rejects on an
       // errored or locked body — all safe to swallow here.
       try {
-        await this.#response.body?.cancel(err);
+        await this.#cancelBodyInternal(err);
       } catch {
         // ignore
       }
       throw err;
     } finally {
+      this.#finishProgress?.();
       this.#abortController.clearTimeout();
     }
   }
 }
 
-export async function makeRequest(state: RequestBuilderState) {
+export async function makeRequest(state: RequestBuilderState, extraSignal?: AbortSignal) {
   if (state.url == null) {
     throw new Error("You must specify a URL before fetching.");
   }
@@ -916,15 +1000,6 @@ export async function makeRequest(state: RequestBuilderState) {
     abortController.clearTimeout();
     throw err;
   }
-  const contentLength = getContentLength();
-  const result = new RequestResponse({
-    response,
-    originalUrl: state.url.toString(),
-    progressBar: getProgressBar(contentLength),
-    onProgress: state.onProgress,
-    contentLength,
-    abortController,
-  });
   const shouldThrowOnError = !response.ok && (
     !state.noThrow
     || (state.noThrow instanceof Array && !state.noThrow.includes(response.status))
@@ -933,13 +1008,22 @@ export async function makeRequest(state: RequestBuilderState) {
     // await the cancel so the body resource is fully consumed before throwing,
     // so that we don't leak resources
     try {
-      await result.cancelBody();
+      await response.body?.cancel();
     } catch {
       // ignore
     }
-    result.throwIfNotOk();
+    abortController.clearTimeout();
+    throwIfResponseNotOk(response, state.url.toString());
   }
-  return result;
+  const contentLength = getContentLength();
+  return new RequestResponse({
+    response,
+    originalUrl: state.url.toString(),
+    progressBar: response.body == null ? undefined : getProgressBar(contentLength),
+    onProgress: state.onProgress,
+    contentLength,
+    abortController,
+  });
 
   function getProgressBar(contentLength: number | undefined) {
     if (state.progressOptions == null || state.progressBarFactory == null) {
@@ -957,38 +1041,65 @@ export async function makeRequest(state: RequestBuilderState) {
       return undefined;
     }
     const length = parseInt(contentLength, 10);
-    return isNaN(length) ? undefined : length;
+    return isNaN(length) || length < 0 ? undefined : length;
   }
 
   function getAbortController(): RequestAbortController {
+    const signals: AbortSignal[] = [];
+    if (state.signal != null) {
+      signals.push(state.signal);
+    }
+    if (extraSignal != null) {
+      signals.push(extraSignal);
+    }
+    for (const signal of signals) {
+      if (signal.aborted) {
+        const controller = new AbortController();
+        controller.abort(signal.reason);
+        return {
+          controller,
+          hasCleanup: false,
+          clearTimeout() {
+            // do nothing
+          },
+        };
+      }
+    }
+
     const baseController = getTimeoutAbortController() ?? {
       controller: new AbortController(),
+      hasCleanup: false,
       clearTimeout() {
         // do nothing
       },
     };
 
-    if (state.signal == null) {
+    if (signals.length === 0) {
       return baseController;
     }
-
-    if (state.signal.aborted) {
-      baseController.controller.abort(state.signal.reason);
-      return baseController;
-    }
-
-    const onAbort = () => {
-      baseController.controller.abort(state.signal!.reason);
-    };
-    state.signal.addEventListener("abort", onAbort, { once: true });
 
     const originalClearTimeout = baseController.clearTimeout;
+    const listeners: Array<[AbortSignal, () => void]> = [];
+    const clearAll = () => {
+      originalClearTimeout();
+      for (const [signal, listener] of listeners) {
+        signal.removeEventListener("abort", listener);
+      }
+      listeners.length = 0;
+    };
+    for (const signal of signals) {
+      const onAbort = () => {
+        clearAll();
+        baseController.controller.abort(signal.reason);
+      };
+      listeners.push([signal, onAbort]);
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+
     return {
       controller: baseController.controller,
-      clearTimeout() {
-        originalClearTimeout();
-        state.signal?.removeEventListener("abort", onAbort);
-      },
+      hasCleanup: true,
+      clearTimeout: clearAll,
     };
   }
 
@@ -1004,11 +1115,175 @@ export async function makeRequest(state: RequestBuilderState) {
     );
     return {
       controller,
+      hasCleanup: true,
       clearTimeout() {
         clearTimeout(timeoutId);
       },
     };
   }
+}
+
+function throwIfResponseNotOk(response: Response, originalUrl: string): void {
+  if (!response.ok) {
+    const statusText = response.statusText.trim();
+    const reason = statusText.length > 0 ? statusText : `status code ${response.status}`;
+    throw new Error(`Error making request to ${originalUrl}: ${reason}`);
+  }
+}
+
+function createTrackedBodyStream(opts: {
+  upstreamBody: ReadableStream<Uint8Array>;
+  abortController: RequestAbortController;
+  progressBar: ProgressBar | undefined;
+  onProgress: ((event: ProgressEvent) => void)[];
+  contentLength: number | undefined;
+}): {
+  stream: ReadableStream<Uint8Array>;
+  cancel: (reason?: unknown) => Promise<void>;
+  finish: () => void;
+} {
+  const { upstreamBody, abortController, progressBar, onProgress, contentLength } = opts;
+  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+  let loaded = 0;
+  let finished = false;
+  let cancelled = false;
+  let cancelPromise: Promise<void> | undefined;
+
+  const finish = () => {
+    if (!finished) {
+      finished = true;
+      progressBar?.finish();
+      abortController.clearTimeout();
+    }
+  };
+
+  const cancelUpstream = (reason?: unknown): Promise<void> => {
+    if (cancelPromise != null) {
+      return cancelPromise;
+    }
+    cancelled = true;
+    cancelPromise = (async () => {
+      const currentReader = reader;
+      reader = undefined;
+      if (currentReader != null) {
+        try {
+          await currentReader.cancel(reason);
+        } catch {
+          // ignore
+        }
+        try {
+          currentReader.releaseLock();
+        } catch {
+          // ignore
+        }
+      } else {
+        try {
+          await upstreamBody.cancel(reason);
+        } catch {
+          // ignore
+        }
+      }
+      finish();
+    })();
+    return cancelPromise;
+  };
+
+  const closeSafely = (controller: ReadableStreamDefaultController<Uint8Array>) => {
+    try {
+      controller.close();
+    } catch {
+      // ignore if already closed, errored, or cancelled
+    }
+  };
+
+  const stream = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      if (cancelled) {
+        closeSafely(controller);
+        return;
+      }
+      let activeReader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+      try {
+        if (reader == null) {
+          reader = upstreamBody.getReader();
+        }
+        activeReader = reader;
+        const { done, value } = await activeReader.read();
+        if (cancelled) {
+          closeSafely(controller);
+          return;
+        }
+        if (done || value == null) {
+          if (reader === activeReader) {
+            reader = undefined;
+          }
+          try {
+            activeReader.releaseLock();
+          } catch {
+            // ignore
+          }
+          const signal = abortController.controller.signal;
+          finish();
+          if (signal.aborted) {
+            controller.error(signal.reason);
+          } else {
+            controller.close();
+          }
+          return;
+        }
+        loaded += value.byteLength;
+        progressBar?.increment(value.byteLength);
+        if (onProgress.length > 0) {
+          const event: ProgressEvent = { loaded, total: contentLength };
+          for (const callback of onProgress) {
+            callback(event);
+          }
+        }
+        if (cancelled) {
+          closeSafely(controller);
+          return;
+        }
+        controller.enqueue(value);
+      } catch (err) {
+        // release the lock before cancelling upstream so the underlying fetch resource isn't leaked
+        if (activeReader != null) {
+          if (reader === activeReader) {
+            reader = undefined;
+          }
+          try {
+            activeReader.releaseLock();
+          } catch {
+            // ignore
+          }
+        }
+        try {
+          await upstreamBody.cancel(err);
+        } catch {
+          // ignore
+        }
+        finish();
+        throw err;
+      }
+    },
+    cancel(reason) {
+      return cancelUpstream(reason);
+    },
+  }, { highWaterMark: 0 });
+
+  const cancel = async (reason?: unknown) => {
+    // cancel the wrapper stream itself when unlocked so subsequent reads see a closed stream
+    if (!stream.locked) {
+      try {
+        await stream.cancel(reason);
+        return;
+      } catch {
+        // fall through to cancelUpstream
+      }
+    }
+    await cancelUpstream(reason);
+  };
+
+  return { stream, cancel, finish };
 }
 
 // maps a non-thenable Proxy back to the real RequestBuilder it wraps
@@ -1051,26 +1326,15 @@ function resolvePipeToPathParams(
   pathOrOptions: string | URL | Path | WriteFileOptions | undefined,
   maybeOptions: WriteFileOptions | undefined,
   originalUrl: string | URL | undefined,
+  baseDir?: Path,
 ) {
-  let filePath: Path | undefined;
-  let options: WriteFileOptions | undefined;
-  if (typeof pathOrOptions === "string" || pathOrOptions instanceof URL) {
-    filePath = new Path(pathOrOptions).resolve();
-    options = maybeOptions;
-  } else if (pathOrOptions instanceof Path) {
-    filePath = pathOrOptions.resolve();
-    options = maybeOptions;
-  } else if (typeof pathOrOptions === "object") {
-    options = pathOrOptions;
-  } else if (pathOrOptions === undefined) {
-    options = maybeOptions;
-  }
+  let { filePath, options } = parsePipeToPathArgs(pathOrOptions, maybeOptions, baseDir);
   if (filePath === undefined) {
-    filePath = new Path(getFileNameFromUrlOrThrow(originalUrl));
+    const fileName = getFileNameFromUrlOrThrow(originalUrl);
+    filePath = baseDir != null ? baseDir.resolve(fileName) : new Path(fileName).resolve();
   } else if (filePath.isDirSync()) {
-    filePath = filePath.join(getFileNameFromUrlOrThrow(originalUrl));
+    filePath = filePath.join(getFileNameFromUrlOrThrow(originalUrl)).resolve();
   }
-  filePath = filePath.resolve();
 
   return {
     filePath,
@@ -1087,4 +1351,29 @@ function resolvePipeToPathParams(
     }
     return fileName;
   }
+}
+
+function parsePipeToPathArgs(
+  pathOrOptions: string | URL | Path | WriteFileOptions | undefined,
+  maybeOptions: WriteFileOptions | undefined,
+  baseDir?: Path,
+): { filePath: Path | undefined; options: WriteFileOptions | undefined } {
+  let filePath: Path | undefined;
+  let options: WriteFileOptions | undefined;
+  if (typeof pathOrOptions === "string" || pathOrOptions instanceof URL) {
+    filePath = resolveAgainstBaseDir(new Path(pathOrOptions), baseDir);
+    options = maybeOptions;
+  } else if (pathOrOptions instanceof Path) {
+    filePath = resolveAgainstBaseDir(pathOrOptions, baseDir);
+    options = maybeOptions;
+  } else if (typeof pathOrOptions === "object") {
+    options = pathOrOptions;
+  } else if (pathOrOptions === undefined) {
+    options = maybeOptions;
+  }
+  return { filePath, options };
+}
+
+function resolveAgainstBaseDir(path: Path, baseDir?: Path): Path {
+  return baseDir != null ? baseDir.resolve(path.toString()) : path.resolve();
 }
