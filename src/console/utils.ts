@@ -1,5 +1,5 @@
 import { logger, LoggerRefreshItemKind } from "./logger.ts";
-import { maybeConsoleSize, stripAnsiCodes, type TextItem } from "@david/console-static-text";
+import { type ConsoleSize, maybeConsoleSize, stripAnsiCodes, type TextItem } from "@david/console-static-text";
 import { stderr, stdin } from "@david/shell";
 import { hasFallbackTty, ttyStdin } from "./ttyFallback.ts";
 
@@ -97,6 +97,29 @@ export function setNotTtyForTesting() {
   isOutputTty = false;
 }
 
+/** @internal */
+export interface MockTtyForTesting {
+  input: Pick<typeof stdin, "read" | "setRaw">;
+  size: ConsoleSize;
+  onLogOnce?: (items: TextItem[], size: ConsoleSize) => void;
+}
+
+let mockTtyForTesting: MockTtyForTesting | undefined;
+
+/** @internal */
+export async function withMockTtyForTesting<T>(
+  mock: MockTtyForTesting,
+  action: () => Promise<T>,
+): Promise<T> {
+  const prev = mockTtyForTesting;
+  mockTtyForTesting = mock;
+  try {
+    return await action();
+  } finally {
+    mockTtyForTesting = prev;
+  }
+}
+
 function isTerminal(pipe: { isTerminal?(): boolean }) {
   if (typeof pipe.isTerminal === "function") {
     return pipe.isTerminal();
@@ -122,7 +145,7 @@ export function undefinedOnAbort<T>(
 ): Promise<T | undefined> {
   if (signal == null) return p;
   return p.catch((err) => {
-    if (signal.aborted && err === signal.reason) return undefined;
+    if (signal.aborted && Object.is(err, signal.reason)) return undefined;
     throw err;
   });
 }
@@ -164,71 +187,142 @@ export interface SelectionOptions<TReturn> {
    */
   signal?: AbortSignal;
   onKey: (key: string | Keys) => TReturn | undefined;
+  onCancel?: () => void;
 }
 
 export function createSelection<TReturn>(options: SelectionOptions<TReturn>): Promise<TReturn | undefined> {
+  const mockTty = mockTtyForTesting;
   // stderr being a tty still gates prompts — that's where the UI is rendered.
   // for stdin we fall back to /dev/tty (or CONIN$ on Windows) when the
   // process's stdin is a pipe, so prompts work in `cmd | script.ts`.
-  const input = isOutputTty ? resolvePromptInput() : undefined;
+  const input = mockTty != null ? mockTty.input : (isOutputTty ? resolvePromptInput() : undefined);
   if (input == null) {
     throw new Error(`Cannot prompt when not a tty. (Prompt: '${options.message}')`);
   }
-  if (maybeConsoleSize() == null) {
+  if (mockTty == null && maybeConsoleSize() == null) {
     throw new Error(`Cannot prompt when can't get console size. (Prompt: '${options.message}')`);
   }
   const { signal } = options;
   if (signal?.aborted) {
     return Promise.reject(signal.reason);
   }
-  return ensureSingleSelection(input, async () => {
-    logger.setItems(LoggerRefreshItemKind.Selection, options.render());
+  return ensureSingleSelection(
+    input,
+    async () => {
+      const renderItems = options.render();
+      if (mockTty == null) {
+        logger.setItems(LoggerRefreshItemKind.Selection, renderItems);
+      }
 
-    try {
-      for await (const key of readKeys(input, signal)) {
-        const keyResult = options.onKey(key);
-        if (keyResult != null) return keyResult;
-        logger.setItems(LoggerRefreshItemKind.Selection, options.render());
+      let completed = false;
+      try {
+        for await (const key of readKeys(input, signal)) {
+          const keyResult = options.onKey(key);
+          if (keyResult != null) {
+            completed = true;
+            return keyResult;
+          }
+          const updated = options.render();
+          if (mockTty == null) {
+            logger.setItems(LoggerRefreshItemKind.Selection, updated);
+          }
+        }
+        return undefined;
+      } finally {
+        if (!completed) {
+          options.onCancel?.();
+        }
+        // Clear the live area and, when noClear is set, commit the final render to scrollback.
+        // Doing this in finally makes the abort path behave like the success path so subsequent
+        // output isn't overwritten by the next refresh.
+        const size = mockTty?.size ?? maybeConsoleSize() ?? {
+          columns: process.stderr?.columns ?? process.stdout?.columns ?? 80,
+          rows: process.stderr?.rows ?? process.stdout?.rows ?? 24,
+        };
+        if (mockTty != null) {
+          if (options.noClear) {
+            mockTty.onLogOnce?.(options.render(), size);
+          }
+        } else {
+          logger.setItems(LoggerRefreshItemKind.Selection, [], size);
+          if (options.noClear) {
+            logger.logOnce(options.render(), size);
+          }
+        }
       }
-      return undefined;
-    } finally {
-      // clear the live area and, when noClear is set, also commit the
-      // final render to scrollback. doing this in finally makes the abort
-      // path behave like the success path so subsequent output isn't
-      // overwritten by the next refresh.
-      const size = {
-        columns: process.stdout.columns ?? 80,
-        rows: process.stdout.rows ?? 24,
-      };
-      logger.setItems(LoggerRefreshItemKind.Selection, [], size);
-      if (options.noClear) {
-        logger.logOnce(options.render(), size);
-      }
-    }
-  });
+    },
+    signal,
+    mockTty == null,
+  );
 }
 
 let lastPromise: Promise<any> = Promise.resolve();
-function ensureSingleSelection<TReturn>(input: PromptInput, action: () => Promise<TReturn>) {
+function ensureSingleSelection<TReturn>(
+  input: PromptInput,
+  action: () => Promise<TReturn>,
+  signal: AbortSignal | undefined,
+  toggleCursor: boolean,
+): Promise<TReturn> {
   const currentLastPromise = lastPromise;
-  const currentPromise = (async () => {
-    try {
-      await currentLastPromise;
-    } catch {
-      // ignore
-    }
-    hideCursor();
-    try {
-      input.setRaw(true);
-      try {
-        return await action();
-      } finally {
-        input.setRaw(false);
+  let releaseQueue!: () => void;
+  const nextQueuePromise = new Promise<void>((resolve) => {
+    releaseQueue = resolve;
+  });
+  lastPromise = nextQueuePromise;
+
+  return new Promise<TReturn>((resolve, reject) => {
+    let abortedWhileQueued = false;
+    const onAbortWhileQueued = () => {
+      abortedWhileQueued = true;
+      reject(signal!.reason);
+    };
+    if (signal != null) {
+      if (signal.aborted) {
+        abortedWhileQueued = true;
+        reject(signal.reason);
+      } else {
+        signal.addEventListener("abort", onAbortWhileQueued, { once: true });
       }
-    } finally {
-      showCursor();
     }
-  })();
-  lastPromise = currentPromise;
-  return currentPromise;
+
+    (async () => {
+      try {
+        try {
+          await currentLastPromise;
+        } catch {
+          // ignore
+        }
+        signal?.removeEventListener("abort", onAbortWhileQueued);
+        if (abortedWhileQueued || signal?.aborted) {
+          if (!abortedWhileQueued) {
+            reject(signal!.reason);
+          }
+          return;
+        }
+        try {
+          let result!: TReturn;
+          if (toggleCursor) {
+            hideCursor();
+          }
+          try {
+            input.setRaw(true);
+            try {
+              result = await action();
+            } finally {
+              input.setRaw(false);
+            }
+          } finally {
+            if (toggleCursor) {
+              showCursor();
+            }
+          }
+          resolve(result);
+        } catch (err) {
+          reject(err);
+        }
+      } finally {
+        releaseQueue();
+      }
+    })();
+  });
 }

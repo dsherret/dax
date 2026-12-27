@@ -48,31 +48,17 @@ export interface PromptInputMask {
 const defaultMask: Required<PromptInputMask> = { char: "*", lastVisible: false };
 
 export function prompt(optsOrMessage: PromptOptions | string, options?: Omit<PromptOptions, "message">) {
-  return maybePrompt(optsOrMessage, options).then(resultOrExit);
+  return runPrompt(resolvePromptOptions(optsOrMessage, options)).then(resultOrExit);
 }
 
 export function maybePrompt(optsOrMessage: PromptOptions | string, options?: Omit<PromptOptions, "message">) {
-  const opts = typeof optsOrMessage === "string"
-    ? {
-      message: optsOrMessage,
-      ...options,
-    }
-    : optsOrMessage;
-
-  return undefinedOnAbort(
-    opts.signal,
-    createSelection({
-      message: opts.message,
-      noClear: opts.noClear,
-      signal: opts.signal,
-      ...innerPrompt(opts),
-    }),
-  );
+  const opts = resolvePromptOptions(optsOrMessage, options);
+  return undefinedOnAbort(opts.signal, runPrompt(opts));
 }
 
 export function innerPrompt(
   opts: PromptOptions,
-): Pick<SelectionOptions<string | undefined>, "render" | "onKey"> {
+): Pick<SelectionOptions<string | undefined>, "render" | "onKey" | "onCancel"> {
   let mask = opts.mask ?? false;
   if (mask && typeof mask === "boolean") {
     mask = defaultMask;
@@ -105,7 +91,31 @@ export function innerPrompt(
       }
       return undefined;
     },
+    onCancel: () => {
+      drawState.hasCompleted = true;
+    },
   };
+}
+
+function resolvePromptOptions(
+  optsOrMessage: PromptOptions | string,
+  options?: Omit<PromptOptions, "message">,
+): PromptOptions {
+  return typeof optsOrMessage === "string"
+    ? {
+      message: optsOrMessage,
+      ...options,
+    }
+    : optsOrMessage;
+}
+
+function runPrompt(opts: PromptOptions) {
+  return createSelection({
+    message: opts.message,
+    noClear: opts.noClear,
+    signal: opts.signal,
+    ...innerPrompt(opts),
+  });
 }
 
 interface DrawState {

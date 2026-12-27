@@ -32,23 +32,11 @@ export interface SelectOptions {
 }
 
 export function select(opts: SelectOptions) {
-  return maybeSelect(opts).then(resultOrExit);
+  return runSelect(opts).then(resultOrExit);
 }
 
 export function maybeSelect(opts: SelectOptions) {
-  if (opts.options.length < 1) {
-    throw new Error(`You must provide at least one option. (Prompt: '${opts.message}')`);
-  }
-
-  return undefinedOnAbort(
-    opts.signal,
-    createSelection({
-      message: opts.message,
-      noClear: opts.noClear,
-      signal: opts.signal,
-      ...innerSelect(opts),
-    }),
-  );
+  return undefinedOnAbort(opts.signal, runSelect(opts));
 }
 
 export function innerSelect(
@@ -88,6 +76,19 @@ interface DrawState {
   activeIndex: number;
   items: string[];
   hasCompleted: boolean;
+}
+
+function runSelect(opts: SelectOptions) {
+  if (opts.options.length < 1) {
+    throw new Error(`You must provide at least one option. (Prompt: '${opts.message}')`);
+  }
+
+  return createSelection({
+    message: opts.message,
+    noClear: opts.noClear,
+    signal: opts.signal,
+    ...innerSelect(opts),
+  });
 }
 
 function render(state: DrawState): TextItem[] {

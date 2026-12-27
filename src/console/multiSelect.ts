@@ -38,23 +38,11 @@ export interface MultiSelectOptions {
 }
 
 export function multiSelect(opts: MultiSelectOptions) {
-  return maybeMultiSelect(opts).then(resultOrExit);
+  return runMultiSelect(opts).then(resultOrExit);
 }
 
 export function maybeMultiSelect(opts: MultiSelectOptions) {
-  if (opts.options.length === 0) {
-    throw new Error(`You must provide at least one option. (Prompt: '${opts.message}')`);
-  }
-
-  return undefinedOnAbort(
-    opts.signal,
-    createSelection({
-      message: opts.message,
-      noClear: opts.noClear,
-      signal: opts.signal,
-      ...innerMultiSelect(opts),
-    }),
-  );
+  return undefinedOnAbort(opts.signal, runMultiSelect(opts));
 }
 
 export function innerMultiSelect(
@@ -119,6 +107,19 @@ interface DrawState {
 interface ItemDrawState {
   selected: boolean;
   text: string;
+}
+
+function runMultiSelect(opts: MultiSelectOptions) {
+  if (opts.options.length === 0) {
+    throw new Error(`You must provide at least one option. (Prompt: '${opts.message}')`);
+  }
+
+  return createSelection({
+    message: opts.message,
+    noClear: opts.noClear,
+    signal: opts.signal,
+    ...innerMultiSelect(opts),
+  });
 }
 
 function render(state: DrawState): TextItem[] {
