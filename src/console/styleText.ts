@@ -18,7 +18,7 @@ export function styleText(format: TextFormat, text: string): string {
   return nodeStyleText(format, text, { validateStream: false });
 }
 
-function hasColors() {
+export function hasColors(): boolean {
   // FORCE_COLOR takes precedence over NO_COLOR in node, so match that here.
   // The values that enable color mirror node's tty.WriteStream#getColorDepth.
   const forceColor = process.env.FORCE_COLOR;

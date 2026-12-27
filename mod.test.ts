@@ -1,6 +1,6 @@
-import { assertEquals } from "@std/assert";
+import { assert, assertEquals, assertRejects } from "@std/assert";
+import process from "node:process";
 import $, { build$, CommandBuilder, Path, PathRef } from "./mod.ts";
-import { assert } from "@std/assert";
 import { styleText } from "./src/console/styleText.ts";
 import { setNotTtyForTesting } from "./src/console/utils.ts";
 
@@ -284,4 +284,231 @@ Deno.test("ensure deprecated PathRef export still works", () => {
   const path = new PathRef("hello");
   assert(path instanceof Path);
   assert(path instanceof PathRef);
+});
+
+Deno.test("setErrorLogger isolates parent/builder and preserves TreeBox inheritance", async () => {
+  const parent$ = build$();
+  const parentLogs: unknown[][] = [];
+  const childLogs: unknown[][] = [];
+  const child$ = parent$.build$();
+  const forkedChild$ = parent$.build$({ commandBuilder: (b) => b.cwd(".") });
+
+  parent$.setErrorLogger((...args) => parentLogs.push(args));
+  child$.setErrorLogger((...args) => childLogs.push(args));
+
+  // child.setErrorLogger does not sever commandBuilder inheritance from parent
+  parent$.setPrintCommand(true);
+  await parent$`echo from-parent`.quiet();
+  await child$`echo from-child`.quiet();
+  await forkedChild$`echo from-forked`.printCommand(true).quiet();
+  assertEquals(parentLogs, [
+    [styleText("white", ">"), styleText("blue", "echo from-parent")],
+    [styleText("white", ">"), styleText("blue", "echo from-forked")],
+  ]);
+  assertEquals(childLogs, [
+    [styleText("white", ">"), styleText("blue", "echo from-child")],
+  ]);
+
+  // unforked child created before parent.setErrorLogger inherits updates
+  const inheritingChild$ = parent$.build$();
+  const updatedLogs: unknown[][] = [];
+  parent$.setErrorLogger((...args) => updatedLogs.push(args));
+  await inheritingChild$`echo inherited`.quiet();
+  assertEquals(updatedLogs, [
+    [styleText("white", ">"), styleText("blue", "echo inherited")],
+  ]);
+
+  // caller-supplied CommandBuilder is also isolated from setErrorLogger
+  const externalLogs: unknown[] = [];
+  const baseCb = new CommandBuilder().printCommand(true);
+  baseCb.setPrintCommandLogger((cmd) => externalLogs.push(cmd));
+  const custom$ = build$({ commandBuilder: baseCb });
+  const customLogs: unknown[][] = [];
+  custom$.setErrorLogger((...args) => customLogs.push(args));
+
+  await baseCb.command("echo from-base").quiet();
+  assertEquals(externalLogs, ["echo from-base"]);
+  assertEquals(customLogs, []);
+});
+
+Deno.test("logGroup awaits PromiseLike thenables before decrementing logDepth", async () => {
+  const local$ = build$();
+  let resolveThenable!: (val: string) => void;
+  const inner = new Promise<string>((resolve) => {
+    resolveThenable = resolve;
+  });
+  const thenable: PromiseLike<string> = {
+    then(onfulfilled, onrejected) {
+      return inner.then(onfulfilled, onrejected);
+    },
+  };
+
+  assertEquals(local$.logDepth, 0);
+  const p = local$.logGroup(() => thenable);
+  // depth remains incremented while thenable is pending
+  assertEquals(local$.logDepth, 1);
+  resolveThenable("done");
+  assertEquals(await p, "done");
+  assertEquals(local$.logDepth, 0);
+
+  // rejected thenable and synchronously throwing then() still decrement logDepth
+  const rejectingThenable: PromiseLike<never> = {
+    then(_onfulfilled, onrejected) {
+      return Promise.reject(new Error("thenable reject")).then(undefined, onrejected);
+    },
+  };
+  await assertRejects(() => local$.logGroup(() => rejectingThenable), Error, "thenable reject");
+  assertEquals(local$.logDepth, 0);
+
+  const syncThrowThenable: PromiseLike<never> = {
+    then() {
+      throw new Error("sync then throw");
+    },
+  };
+  await assertRejects(() => local$.logGroup(() => syncThrowThenable), Error, "sync then throw");
+  assertEquals(local$.logDepth, 0);
+
+  // CommandBuilder is also a PromiseLike
+  const cmdResult = await local$.logGroup(() => local$`echo ok`.quiet());
+  assertEquals(cmdResult.code, 0);
+  assertEquals(local$.logDepth, 0);
+});
+
+Deno.test("withRetries respects quiet and preserves last error cause", async () => {
+  const local$ = build$();
+  const logs: unknown[][] = [];
+  local$.setInfoLogger((...args) => logs.push(args));
+  local$.setWarnLogger((...args) => logs.push(args));
+  local$.setErrorLogger((...args) => logs.push(args));
+
+  const rootCause = new Error("attempt 2 boom");
+  let attempt = 0;
+  const err = await assertRejects(
+    () =>
+      local$.withRetries({
+        count: 2,
+        delay: 0,
+        quiet: true,
+        action() {
+          attempt++;
+          return Promise.reject(attempt === 1 ? new Error("attempt 1") : rootCause);
+        },
+      }),
+    Error,
+    "Failed after 2 attempts.",
+  );
+  assertEquals(logs, []);
+  assertEquals(err.cause, rootCause);
+
+  const zeroErr = await assertRejects(
+    () =>
+      local$.withRetries({
+        count: 0,
+        delay: 0,
+        quiet: true,
+        action: () => Promise.resolve("ok"),
+      }),
+    Error,
+    "Failed after 0 attempts.",
+  );
+  assertEquals("cause" in zeroErr, false);
+
+  const falsyErr = await assertRejects(
+    () =>
+      local$.withRetries({
+        count: 1,
+        delay: 0,
+        quiet: true,
+        action: () => Promise.reject(0),
+      }),
+    Error,
+    "Failed after 1 attempts.",
+  );
+  assertEquals("cause" in falsyErr, true);
+  assertEquals(falsyErr.cause, 0);
+});
+
+Deno.test("$.which and $.whichSync forward custom environment", async () => {
+  const fileInfo = { isFile: true, isSymlink: false, mode: 0o755 };
+  const fakeEnv = {
+    env(key: string) {
+      return key === "PATH" ? "/fake-bin" : undefined;
+    },
+    stat(path: string) {
+      if (path === "/fake-bin/my-custom-tool") {
+        return Promise.resolve(fileInfo);
+      }
+      return Promise.reject(new Error("not found"));
+    },
+    statSync(path: string) {
+      if (path === "/fake-bin/my-custom-tool") {
+        return fileInfo;
+      }
+      throw new Error("not found");
+    },
+    lstat(path: string) {
+      return this.stat(path);
+    },
+    lstatSync(path: string) {
+      return this.statSync(path);
+    },
+    readLink() {
+      return Promise.reject(new Error("not a symlink"));
+    },
+    readLinkSync() {
+      throw new Error("not a symlink");
+    },
+    isWindows: false,
+  };
+  assertEquals(await $.which("my-custom-tool", fakeEnv), "/fake-bin/my-custom-tool");
+  assertEquals($.whichSync("my-custom-tool", fakeEnv), "/fake-bin/my-custom-tool");
+});
+
+Deno.test("$.log handles symbols and respects NO_COLOR for inspected objects", () => {
+  const local$ = build$();
+  const logs: string[] = [];
+  local$.setInfoLogger((text: string) => logs.push(text));
+
+  const prevNoColor = process.env.NO_COLOR;
+  const prevForceColor = process.env.FORCE_COLOR;
+  try {
+    delete process.env.FORCE_COLOR;
+    process.env.NO_COLOR = "1";
+    local$.log(Symbol("sym"), { a: 1 });
+    assertEquals(logs.length, 1);
+    assert(logs[0].includes("Symbol(sym)"));
+    assertEquals($.stripAnsi(logs[0]), logs[0]);
+  } finally {
+    if (prevNoColor == null) delete process.env.NO_COLOR;
+    else process.env.NO_COLOR = prevNoColor;
+    if (prevForceColor == null) delete process.env.FORCE_COLOR;
+    else process.env.FORCE_COLOR = prevForceColor;
+  }
+});
+
+Deno.test("$.all counts only CommandBuilders for tailDisplay sizing", async () => {
+  const local$ = build$();
+  let capturedMaxLines: ((ctx: { size: { rows: number } | undefined }) => number) | undefined;
+  const origTailDisplay = CommandBuilder.prototype.tailDisplay;
+  CommandBuilder.prototype.tailDisplay = function (opts?: any) {
+    if (opts && typeof opts === "object" && typeof opts.maxLines === "function") {
+      capturedMaxLines = opts.maxLines;
+    }
+    return origTailDisplay.call(this, opts);
+  };
+  try {
+    const [cmdResult, p1, p2, p3] = await local$.all([
+      local$`echo hi`.quiet(),
+      Promise.resolve(1),
+      Promise.resolve(2),
+      Promise.resolve(3),
+    ]);
+    assertEquals(cmdResult.code, 0);
+    assertEquals([p1, p2, p3], [1, 2, 3]);
+    assert(capturedMaxLines != null);
+    // with 1 CommandBuilder and 40 rows, 90% / 1 = 36 (not 40 * 0.9 / 4 = 9)
+    assertEquals(capturedMaxLines({ size: { rows: 40 } }), 36);
+  } finally {
+    CommandBuilder.prototype.tailDisplay = origTailDisplay;
+  }
 });
