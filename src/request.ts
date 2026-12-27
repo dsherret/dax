@@ -82,7 +82,7 @@ export class RequestBuilder implements PromiseLike<RequestResponse> {
       url: state.url,
       body: state.body,
       cache: state.cache,
-      headers: state.headers,
+      headers: { ...state.headers },
       integrity: state.integrity,
       keepalive: state.keepalive,
       method: state.method,
@@ -97,7 +97,7 @@ export class RequestBuilder implements PromiseLike<RequestResponse> {
       onProgress: [...state.onProgress],
       timeout: state.timeout,
       signal: state.signal,
-      beforeRequest: state.beforeRequest,
+      beforeRequest: state.beforeRequest == null ? undefined : [...state.beforeRequest],
     };
   }
 
@@ -198,7 +198,7 @@ export class RequestBuilder implements PromiseLike<RequestResponse> {
     onfulfilled?: ((value: RequestResponse) => TResult1 | PromiseLike<TResult1>) | null | undefined,
     onrejected?: ((reason: any) => TResult2 | PromiseLike<TResult2>) | null | undefined,
   ): PromiseLike<TResult1 | TResult2> {
-    return this.fetch().then(onfulfilled).catch(onrejected);
+    return this.fetch().then(onfulfilled, onrejected);
   }
 
   /** Fetches and gets the response. */
@@ -681,7 +681,9 @@ export class RequestResponse {
    */
   throwIfNotOk(): void {
     if (!this.ok) {
-      throw new Error(`Error making request to ${this.#originalUrl}: ${this.statusText}`);
+      const statusText = this.statusText.trim();
+      const reason = statusText.length > 0 ? statusText : `status code ${this.status}`;
+      throw new Error(`Error making request to ${this.#originalUrl}: ${reason}`);
     }
   }
 

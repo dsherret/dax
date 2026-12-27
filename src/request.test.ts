@@ -1,4 +1,4 @@
-import { assert, assertEquals, assertRejects } from "@std/assert";
+import { assert, assertEquals, assertRejects, assertThrows } from "@std/assert";
 import { Buffer } from "@std/io/buffer";
 import { toWritableStream } from "@std/io/to-writable-stream";
 import * as path from "node:path";
@@ -284,6 +284,71 @@ Deno.test("$.request", (t) => {
         valuea: result["valuea"],
         valueb: result["valueb"],
       }, data);
+    });
+
+    step("headers are not shared across cloned builders or $.request calls", async () => {
+      const base = new RequestBuilder().url(new URL("/headers", serverUrl)).header("x-base", "1");
+      const withAuth = base.header("authorization", "Bearer secret");
+      const sibling = base.header("x-sibling", "2");
+
+      const authHeaders = await withAuth.json();
+      assertEquals(authHeaders["x-base"], "1");
+      assertEquals(authHeaders["authorization"], "Bearer secret");
+      assertEquals(authHeaders["x-sibling"], undefined);
+      assertEquals(authHeaders["accept"], "application/json");
+
+      const siblingHeaders = JSON.parse(await sibling.text());
+      assertEquals(siblingHeaders["x-base"], "1");
+      assertEquals(siblingHeaders["x-sibling"], "2");
+      assertEquals(siblingHeaders["authorization"], undefined);
+      assert(siblingHeaders["accept"] !== "application/json");
+
+      // ensure $.request does not mutate shared headers on the default $ instance
+      const firstHeaders = await $.request(new URL("/headers", serverUrl))
+        .header("authorization", "Bearer leak-check")
+        .json();
+      assertEquals(firstHeaders["authorization"], "Bearer leak-check");
+      assertEquals(firstHeaders["accept"], "application/json");
+
+      const secondHeaders = JSON.parse(await $.request(new URL("/headers", serverUrl)).text());
+      assertEquals(secondHeaders["authorization"], undefined);
+      assert(secondHeaders["accept"] !== "application/json");
+    });
+
+    step("then does not route onfulfilled errors to onrejected", async () => {
+      let onRejectedCalled = false;
+      await assertRejects(
+        () =>
+          Promise.resolve(
+            new RequestBuilder()
+              .url(new URL("/text-file", serverUrl))
+              .then(
+                async (res) => {
+                  await res.cancelBody();
+                  throw new Error("from onfulfilled");
+                },
+                () => {
+                  onRejectedCalled = true;
+                },
+              ),
+          ),
+        Error,
+        "from onfulfilled",
+      );
+      assertEquals(onRejectedCalled, false);
+
+      let rejectedErr: unknown;
+      const fallback = await new RequestBuilder()
+        .url(new URL("/code/500", serverUrl))
+        .then(
+          () => "unexpected",
+          (err) => {
+            rejectedErr = err;
+            return "handled";
+          },
+        );
+      assertEquals(fallback, "handled");
+      assert(rejectedErr instanceof Error);
     });
 
     step("beforeRequest async return", async () => {
@@ -664,4 +729,26 @@ Deno.test("RequestBuilder[symbols.readable] - cancels response body when pull er
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+Deno.test("RequestResponse.throwIfNotOk - falls back to status code when statusText is empty", () => {
+  for (const statusText of ["", "   "]) {
+    const response = new Response(null, { status: 404, statusText });
+    const requestResponse = makeRequestResponse({
+      response,
+      abortController: new AbortController(),
+      onProgress: [],
+    });
+    const err = assertThrows(() => requestResponse.throwIfNotOk(), Error);
+    assertEquals(err.message, "Error making request to http://localhost/test: status code 404");
+  }
+
+  const responseWithText = new Response(null, { status: 404, statusText: "Not Found" });
+  const requestResponseWithText = makeRequestResponse({
+    response: responseWithText,
+    abortController: new AbortController(),
+    onProgress: [],
+  });
+  const errWithText = assertThrows(() => requestResponseWithText.throwIfNotOk(), Error);
+  assertEquals(errWithText.message, "Error making request to http://localhost/test: Not Found");
 });
