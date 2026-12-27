@@ -1,4 +1,5 @@
 import { assertEquals } from "@std/assert";
+import { renderTextItems, stripAnsiCodes } from "@david/console-static-text";
 import { innerMultiSelect } from "./multiSelect.ts";
 import { createTester } from "./testUtils.ts";
 import { Keys, SelectionItem } from "./utils.ts";
@@ -97,6 +98,22 @@ Deno.test("should render when nothing selected", () => {
     [
       "Some question?",
       " <None>",
+    ].join("\r\n"),
+  );
+});
+
+Deno.test("should apply hangingIndent when wrapping long options", () => {
+  const renderer = innerMultiSelect({
+    message: "Pick?",
+    options: ["A very long option text"],
+  });
+  const text = stripAnsiCodes(renderTextItems(renderer.render(), { columns: 18, rows: 10 }) ?? "");
+  assertEquals(
+    text,
+    [
+      "Pick?",
+      "> [ ] A very long",
+      "      option text",
     ].join("\r\n"),
   );
 });

@@ -42,9 +42,12 @@ export function maybeSelect(opts: SelectOptions) {
 export function innerSelect(
   opts: SelectOptions,
 ): Pick<SelectionOptions<SelectionItem | undefined>, "render" | "onKey"> {
+  const rawIndex = opts.initialIndex ?? 0;
+  const normalizedIndex = Number.isFinite(rawIndex) ? Math.trunc(rawIndex) : 0;
+  const activeIndex = ((normalizedIndex % opts.options.length) + opts.options.length) % opts.options.length;
   const drawState: DrawState = {
     title: opts.message,
-    activeIndex: (opts.initialIndex ?? 0) % opts.options.length,
+    activeIndex,
     items: opts.options,
     hasCompleted: false,
   };
@@ -92,19 +95,19 @@ function runSelect(opts: SelectOptions) {
 }
 
 function render(state: DrawState): TextItem[] {
-  const items = [];
+  const items: TextItem[] = [];
   items.push(styleText(["bold", "blue"], state.title));
   if (state.hasCompleted) {
     items.push({
       text: ` - ${state.items[state.activeIndex]}`,
-      indent: 3,
+      hangingIndent: 3,
     });
   } else {
     for (const [i, text] of state.items.entries()) {
       const prefix = i === state.activeIndex ? "> " : "  ";
       items.push({
         text: `${prefix}${text}`,
-        indent: 4,
+        hangingIndent: 2,
       });
     }
   }

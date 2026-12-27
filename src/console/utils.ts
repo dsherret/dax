@@ -28,57 +28,197 @@ export enum Keys {
 export async function* readKeys(reader: Pick<typeof stdin, "read">, signal: AbortSignal | undefined) {
   // A new decoder is always needed to take into account that UTF-8 sequences are read in pieces.
   const decoder = new TextDecoder();
+  const buf = new Uint8Array(8);
+  let escState = EscState.Normal;
+  let skipNextLf = false;
 
   while (true) {
-    const buf = new Uint8Array(8);
     const byteCount = await reader.read(buf, { signal });
     if (byteCount == null) {
       break;
     }
-    if (byteCount === 3) {
-      if (buf[0] === 27 && buf[1] === 91) {
-        if (buf[2] === 65) {
-          yield Keys.Up;
+
+    const chunk = buf.subarray(0, byteCount);
+    let textStart = 0;
+    let i = 0;
+
+    const decodeText = (end: number): string | undefined => {
+      if (textStart >= end) {
+        return undefined;
+      }
+      // stream: true preserves trailing bytes of a multibyte UTF-8 sequence split across reads
+      const text = stripAnsiCodes(decoder.decode(chunk.subarray(textStart, end), { stream: true }));
+      return text.length > 0 ? text : undefined;
+    };
+
+    while (i < byteCount) {
+      const b = chunk[i];
+
+      if (escState === EscState.Esc) {
+        if (b === 91) {
+          escState = EscState.CsiStart;
+          i += 1;
+          textStart = i;
           continue;
-        } else if (buf[2] === 66) {
-          yield Keys.Down;
+        }
+        if (b === 79) {
+          escState = EscState.Ss3;
+          i += 1;
+          textStart = i;
           continue;
-        } else if (buf[2] === 67) {
-          yield Keys.Right;
+        }
+        escState = EscState.Normal;
+        // fall through to process b in normal state
+      } else if (escState === EscState.CsiStart) {
+        const arrow = arrowKeyFromByte(b);
+        if (arrow != null) {
+          yield arrow;
+          escState = EscState.Normal;
+          i += 1;
+          textStart = i;
           continue;
-        } else if (buf[2] === 68) {
-          yield Keys.Left;
+        }
+        if (b >= 0x20 && b <= 0x3f) {
+          escState = EscState.CsiParams;
+          i += 1;
+          textStart = i;
+          continue;
+        }
+        if (b >= 0x40 && b <= 0x7e) {
+          escState = EscState.Normal;
+          i += 1;
+          textStart = i;
+          continue;
+        }
+        escState = EscState.Normal;
+        // fall through so control/UTF-8 bytes are not swallowed by malformed CSI
+      } else if (escState === EscState.CsiParams) {
+        if (b >= 0x20 && b <= 0x3f) {
+          i += 1;
+          textStart = i;
+          continue;
+        }
+        if (b >= 0x40 && b <= 0x7e) {
+          escState = EscState.Normal;
+          i += 1;
+          textStart = i;
+          continue;
+        }
+        escState = EscState.Normal;
+        // fall through so control/UTF-8 bytes are not swallowed by malformed CSI
+      } else if (escState === EscState.Ss3) {
+        escState = EscState.Normal;
+        const arrow = arrowKeyFromByte(b);
+        if (arrow != null) {
+          yield arrow;
+          i += 1;
+          textStart = i;
+          continue;
+        }
+        if (b >= 0x20 && b <= 0x7e) {
+          i += 1;
+          textStart = i;
+          continue;
+        }
+        // fall through so control/UTF-8 bytes are not swallowed by malformed SS3
+      }
+
+      if (skipNextLf) {
+        skipNextLf = false;
+        if (b === 10) {
+          i += 1;
+          textStart = i;
           continue;
         }
       }
-    } else if (byteCount === 1) {
-      if (buf[0] === 3) {
+
+      if (b === 3) {
         // ctrl+c
-        break;
-      } else if (buf[0] === 13) {
-        yield Keys.Enter;
-        continue;
-      } else if (buf[0] === 14) {
-        // ctrl+n
-        yield Keys.Down;
-        continue;
-      } else if (buf[0] === 16) {
-        // ctrl+p
-        yield Keys.Up;
-        continue;
-      } else if (buf[0] === 32) {
-        yield Keys.Space;
-        continue;
-      } else if (buf[0] === 127) {
-        yield Keys.Backspace;
+        return;
+      }
+      if (b === 27) {
+        const text = decodeText(i);
+        if (text != null) yield text;
+        escState = EscState.Esc;
+        i += 1;
+        textStart = i;
         continue;
       }
+      if (b === 13) {
+        const text = decodeText(i);
+        if (text != null) yield text;
+        yield Keys.Enter;
+        skipNextLf = true;
+        i += 1;
+        textStart = i;
+        continue;
+      }
+      if (b === 10) {
+        const text = decodeText(i);
+        if (text != null) yield text;
+        yield Keys.Enter;
+        i += 1;
+        textStart = i;
+        continue;
+      }
+      if (b === 14) {
+        // ctrl+n
+        const text = decodeText(i);
+        if (text != null) yield text;
+        yield Keys.Down;
+        i += 1;
+        textStart = i;
+        continue;
+      }
+      if (b === 16) {
+        // ctrl+p
+        const text = decodeText(i);
+        if (text != null) yield text;
+        yield Keys.Up;
+        i += 1;
+        textStart = i;
+        continue;
+      }
+      if (b === 8 || b === 127) {
+        // BS (Windows / ctrl+h) or DEL
+        const text = decodeText(i);
+        if (text != null) yield text;
+        yield Keys.Backspace;
+        i += 1;
+        textStart = i;
+        continue;
+      }
+      if (b === 32) {
+        const text = decodeText(i);
+        if (text != null) yield text;
+        yield Keys.Space;
+        i += 1;
+        textStart = i;
+        continue;
+      }
+      if (b < 32) {
+        // ignore other C0 control bytes so raw control characters are not inserted into prompt text
+        const text = decodeText(i);
+        if (text != null) yield text;
+        i += 1;
+        textStart = i;
+        continue;
+      }
+      i += 1;
     }
-    // stream: true preserves the remaining bytes that the decoder did not interpret as characters.
-    // This is important because we want to handle multibyte characters correctly.
-    const text = stripAnsiCodes(decoder.decode(buf.slice(0, byteCount ?? 0), { stream: true }));
-    if (text.length > 0) {
-      yield text;
+
+    if (byteCount < buf.length) {
+      // a short read ending in CR is a standalone enter press, not a CRLF split at the buffer edge
+      skipNextLf = false;
+    }
+    if (escState === EscState.Normal) {
+      const trailingText = decodeText(byteCount);
+      if (trailingText != null) {
+        yield trailingText;
+      }
+    } else if (escState === EscState.Esc && byteCount < buf.length) {
+      // a short read ending in a bare ESC is a standalone Escape press, not a split sequence
+      escState = EscState.Normal;
     }
   }
 }
@@ -325,4 +465,27 @@ function ensureSingleSelection<TReturn>(
       }
     })();
   });
+}
+
+enum EscState {
+  Normal,
+  Esc,
+  CsiStart,
+  CsiParams,
+  Ss3,
+}
+
+function arrowKeyFromByte(byte: number): Keys | undefined {
+  switch (byte) {
+    case 65:
+      return Keys.Up;
+    case 66:
+      return Keys.Down;
+    case 67:
+      return Keys.Right;
+    case 68:
+      return Keys.Left;
+    default:
+      return undefined;
+  }
 }
