@@ -3,7 +3,8 @@
   "specifiers": {
     "jsr:@david/code-block-writer@^13.0.3": "13.0.3",
     "jsr:@david/console-static-text@~0.3.5": "0.3.5",
-    "jsr:@david/path@~0.3.4": "0.3.4",
+    "jsr:@david/path@~0.3.4": "0.3.5",
+    "jsr:@david/path@~0.3.5": "0.3.5",
     "jsr:@david/publish-on-tag@0.2": "0.2.0",
     "jsr:@david/shell@~0.7.4": "0.7.4",
     "jsr:@david/which-runtime@~0.2.1": "0.2.1",
@@ -72,8 +73,8 @@
     "@david/console-static-text@0.3.5": {
       "integrity": "7a6ab3610e6f0fa5743d56f7a05347a96afa9fae19de2d84ff964f09de441101"
     },
-    "@david/path@0.3.4": {
-      "integrity": "6e9c8e8914401fa7489c50cc9214d5593229bdeb96b23c494f43ed2a518cbf67",
+    "@david/path@0.3.5": {
+      "integrity": "701f612f96227208b91c5d6e66487e12ec91665bb526c30594a5200588ce8ac5",
       "dependencies": [
         "jsr:@std/path@^1.1.6"
       ]
@@ -88,7 +89,7 @@
       "integrity": "af759e0edb644298b3c01fd76c62536894287acbe49ba13a0389f0fbdeacb5c6",
       "dependencies": [
         "jsr:@david/console-static-text",
-        "jsr:@david/path",
+        "jsr:@david/path@~0.3.4",
         "jsr:@david/which",
         "jsr:@std/fmt@1",
         "jsr:@std/io",
@@ -703,7 +704,7 @@
   "workspace": {
     "dependencies": [
       "jsr:@david/console-static-text@~0.3.5",
-      "jsr:@david/path@~0.3.4",
+      "jsr:@david/path@~0.3.5",
       "jsr:@david/publish-on-tag@0.2",
       "jsr:@david/shell@~0.7.4",
       "jsr:@david/which-runtime@~0.2.1",
