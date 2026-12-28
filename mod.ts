@@ -122,11 +122,11 @@ export { type BeforeRequestCallback, RequestBuilder, RequestResponse } from "./s
  * @module
  */
 
-/** Options for using `$.retry({ ... })` */
+/** Options for using `$.withRetries({ ... })` */
 export interface RetryOptions<TReturn> {
-  /** Number of times to retry. */
+  /** Maximum number of attempts. */
   count: number;
-  /** Delay in milliseconds. */
+  /** Delay between attempts (milliseconds, duration string such as `"5s"`, or `DelayIterator`). */
   delay: Delay | DelayIterator;
   /** Action to retry if it throws. */
   action: () => Promise<TReturn>;
@@ -277,11 +277,11 @@ export interface $BuiltInProperties<TExtras extends ExtrasObject = {}> {
   /** Helper function for creating path references, which provide an easier way for
    * working with paths, directories, and files on the file system.
    *
-   * The function creates a new `Path` from a path or URL string, file URL, or for the current module.
+   * The function creates a new `Path` from a path or URL string (such as `import.meta.url`), file URL, or existing `Path`.
    */
   path: typeof createPath;
   /**
-   * Logs with potential indentation (`$.logIndent`)
+   * Logs with potential indentation (`$.logGroup`)
    * and output of commands or request responses.
    *
    * Note: Everything is logged over stderr.
@@ -558,7 +558,7 @@ export interface $BuiltInProperties<TExtras extends ExtrasObject = {}> {
    *
    * ```ts
    * const expr = "some   text   to   echo";
-   * $.raw`echo {expr}`; // outputs: some text to echo
+   * await $.raw`echo ${expr}`; // outputs: some text to echo
    * ```
    *
    * @remarks Most likely you will want to escape arguments or provide
@@ -584,7 +584,7 @@ export interface $BuiltInProperties<TExtras extends ExtrasObject = {}> {
   rawArg<T>(arg: T): RawArg<T>;
   /**
    * Does the provided action until it succeeds (does not throw)
-   * or the specified number of retries (`count`) is hit.
+   * or the specified number of attempts (`count`) is hit.
    */
   withRetries<TReturn>(opts: RetryOptions<TReturn>): Promise<TReturn>;
   /**

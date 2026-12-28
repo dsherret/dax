@@ -212,11 +212,11 @@ Or input redirects:
 ```ts
 // strings
 const data = "my data in a string";
-const bytes = await $`gzip < ${data}`;
+const bytes = await $`gzip < ${data}`.bytes();
 
 // paths
 const path = $.path("file.txt");
-const bytes = await $`gzip < ${path}`;
+const bytes = await $`gzip < ${path}`.bytes();
 
 // requests (this example does not make the request until after 5 seconds)
 const request = $.request("https://plugins.dprint.dev/info.json")
@@ -231,7 +231,7 @@ Supported objects: `string`, `Uint8Array`, `Path`, `RequestBuilder`, `ReadableSt
 ```ts
 await $`command`.stdin("inherit"); // default
 await $`command`.stdin("null");
-await $`command`.stdin(new Uint8Array[1, 2, 3, 4]());
+await $`command`.stdin(new Uint8Array([1, 2, 3, 4]));
 await $`command`.stdin(someReaderOrReadableStream);
 await $`command`.stdin($.path("data.json"));
 await $`command`.stdin($.request("https://plugins.dprint.dev/info.json"));
@@ -337,7 +337,7 @@ Piping stdout or stderr to a `Deno.WriterSync`:
 
 ```ts
 await $`echo 1`.stdout(Deno.stderr);
-await $`deno eval 'console.error(2);`.stderr(Deno.stdout);
+await $`deno eval 'console.error(2);'`.stderr(Deno.stdout);
 ```
 
 Piping to a `WritableStream`:
@@ -473,7 +473,7 @@ await $.all([
 
 The per-item `maxLines` aims for ~90% of the terminal height divided evenly across the items, with a minimum of 3 lines per item — so when there are many items, the combined region may extend past the screen height. The size is recomputed per draw, so it adjusts when the terminal is resized mid-run.
 
-To opt a builder out of the auto-applied tail display, wrap it in a plain `Promise` (e.g. `(async () => await $\`...\`)()`).
+To opt a builder out of the auto-applied tail display, wrap it in a plain `Promise` (e.g. ``(async () => await $`...`)()``).
 
 For structured output (`.text()`, `.json()`, etc.) pass a transform as the second argument — it's invoked on each builder after `tailDisplay` is applied, so the auto-sizing is preserved:
 
@@ -707,7 +707,7 @@ const child = $`deno task build`
 
 ## Shell <a class="anchor" href="#shell">#</a> {#shell}
 
-The shell is cross-platform and uses the parser from [deno_task_shell](https://github.com/denoland/deno_task_shell).
+The shell is cross-platform and implemented in [`@david/shell`](https://github.com/dsherret/shell) using the parser from [deno_task_shell](https://github.com/denoland/deno_task_shell).
 
 Sequential lists:
 
@@ -742,7 +742,7 @@ Trailing `&&`, `||`, `|`, and backslash-newline continue onto the next line as y
 Boolean lists:
 
 ```ts
-// outputs to stdout with 1\n\2n
+// outputs to stdout with 1\n2\n
 await $`echo 1 && echo 2`;
 // outputs to stdout with 1\n
 await $`echo 1 || echo 2`;
@@ -770,9 +770,8 @@ await $`(echo 1 && echo 2) > output.txt`;
 Setting env var for command in the shell (generally you can just use `.env(...)` though):
 
 ```ts
-// result will contain the directory in someDir
-const result = await $`test=123 deno eval 'console.log(Deno.env.get('test'))'`;
-console.log(result.stdout); // 123
+const result = await $`test=123 deno eval 'console.log(Deno.env.get("test"))'`.stdout("piped");
+console.log(result.stdout); // 123\n
 ```
 
 Shell variables (these aren't exported):
@@ -839,7 +838,7 @@ await $`echo "{a,b}"`; // {a,b}
 
 ## Custom cross-platform shell commands <a class="anchor" href="#builtins">#</a> {#builtins}
 
-Currently implemented (though not every option is supported):
+Built-in commands are implemented in [`@david/shell`](https://github.com/dsherret/shell) and take precedence over system binaries on all platforms. Currently implemented (though not every option is supported):
 
 - [`cd`](https://man7.org/linux/man-pages/man1/cd.1p.html) - Change directory command.
   - Note that shells don't export their environment by default.
@@ -853,12 +852,14 @@ Currently implemented (though not every option is supported):
   - Ex. `mkdir -p DIRECTORY...` - Commonly used to make a directory and all its
     parents with no error if it exists.
 - [`pwd`](https://man7.org/linux/man-pages/man1/pwd.1.html) - Prints the current/working directory.
-- [`set`](https://man7.org/linux/man-pages/man1/set.1p.html) - Only supports `pipefail`
+- [`set`](https://man7.org/linux/man-pages/man1/set.1p.html) - Supports `errexit` (`-e`/`+e`, `-o`/`+o errexit`) and `pipefail` (`-o`/`+o pipefail`)
 - [`shopt`](https://www.gnu.org/software/bash/manual/html_node/The-Shopt-Builtin.html) - Only supports `nullglob`, `failglob`, `globstar` (defaults to `globstar`)
 - [`sleep`](https://man7.org/linux/man-pages/man1/sleep.1.html) - Sleep command.
 - [`test`](https://man7.org/linux/man-pages/man1/test.1.html) - Test command.
 - [`touch`](https://man7.org/linux/man-pages/man1/touch.1.html) - Creates a file (note: flags have not been implemented yet).
+- [`export`](https://man7.org/linux/man-pages/man1/export.1p.html) - Exports environment variables.
 - [`unset`](https://man7.org/linux/man-pages/man1/unset.1p.html) - Unsets an environment variable.
+- `:` - Null command (always exits with code `0`).
 - [`cat`](https://man7.org/linux/man-pages/man1/cat.1.html) - Concatenate files and print on the standard output
 - [`printenv`](https://man7.org/linux/man-pages/man1/printenv.1.html) - Print all or part of environment
 - `which` - Resolves the path to an executable (`-a` flag is not supported at this time)
@@ -867,7 +868,7 @@ Currently implemented (though not every option is supported):
 
 You can also register your own commands with the shell parser (see below).
 
-Note that these cross-platform commands can be bypassed by running them through `sh`: `sh -c <command>` (ex. `sh -c cp source destination`). Obviously doing this won't work on Windows though.
+Note that these cross-platform commands can be bypassed by unregistering them via `.unregisterCommand(...)` (see [Default Commands](#command-builder)), invoking an explicit binary path (ex. `/usr/bin/cp`), or running through `sh`: `sh -c <command>` (ex. `sh -c 'cp source destination'`). Invoking external Unix paths or `sh` won't work on Windows.
 
 ## Shell Options <a class="anchor" href="#shell-options">#</a> {#shell-options}
 
@@ -878,7 +879,7 @@ Note that these cross-platform commands can be bypassed by running them through 
 - `globstar` (`shopt -s`/`-u`) - When enabled, `**` matches recursively across directories. Default: **on**
 - `questionGlob` (builder only) - When enabled, `?` matches any single character in glob patterns. When disabled, `?` is treated literally. Default: **off**
 
-These can be configured via builder methods or when building a custom `$`:
+All of these except `errexit` can be configured via builder methods or when building a custom `$`:
 
 ```ts
 const $ = build$({
@@ -961,7 +962,7 @@ $.setErrorLogger(console.log);
 $.setInfoLogger((...args: any[]) => {
   console.error(...args);
   // write args to a file here...
-};)
+});
 ```
 
 ## Making requests <a class="anchor" href="#requests">#</a> {#requests}
@@ -985,7 +986,7 @@ Or get the long form:
 
 ```ts
 const response = await $.request("https://plugins.dprint.dev/info.json");
-console.log(response.code);
+console.log(response.status);
 console.log(await response.json());
 ```
 
@@ -1183,7 +1184,7 @@ try {
     signal: AbortSignal.timeout(5_000),
   });
 } catch (err) {
-  if (err.name !== "AbortError") throw err;
+  if (!(err instanceof Error) || err.name !== "TimeoutError") throw err;
   // prompt timed out
 }
 ```
@@ -1336,7 +1337,7 @@ pb.with(() => {
 
 ### Non-TTY output
 
-When stdout isn't a TTY (CI logs, piped or redirected output), the live UI is suppressed: the prefix and message are emitted as plain log lines whenever they're set, and the per-frame redraw is skipped. Your script behaves the same — the output just degrades gracefully to static lines instead of an animated bar.
+When stderr isn't a TTY (CI logs, piped or redirected output), the live UI is suppressed: the prefix and message are emitted as plain log lines whenever they're set, and the per-frame redraw is skipped. Your script behaves the same — the output just degrades gracefully to static lines instead of an animated bar.
 
 ## Path API <a class="anchor" href="#path">#</a> {#path}
 
@@ -1384,7 +1385,7 @@ const pathRelative = $.path("./relative");
 const pathAbsolute = $.path("/tmp");
 const pathFileUrl = $.path(new URL("file:///tmp")); // converts to /tmp
 const pathStringFileUrl = $.path("file:///tmp"); // converts to /tmp
-const pathImportMeta = $.path(import.meta); // the path for the current module
+const pathImportMeta = $.path(import.meta.url); // the path for the current module
 ```
 
 There are a lot of helper methods here, so check the [documentation on Path](https://jsr.io/@david/path/doc/~/Path) for more details.
@@ -1412,7 +1413,7 @@ console.log(await $.commandExists("deno"));
 console.log($.commandExistsSync("deno"));
 ```
 
-Attempting to do an action until it succeeds or hits the maximum number of retries:
+Attempting to do an action until it succeeds or hits the maximum number of attempts:
 
 ```ts
 await $.withRetries({
@@ -1448,7 +1449,7 @@ Empty lines (like the one above) will not affect the common indentation.
 Remove ansi escape sequences from a string:
 
 ```ts
-$.stripAnsi("[4mHello World[0m");
+$.stripAnsi("\u001B[4mHello World\u001B[0m");
 //=> 'Hello World'
 ```
 

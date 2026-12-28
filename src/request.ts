@@ -336,8 +336,8 @@ export class RequestBuilder implements PromiseLike<RequestResponse> {
    */
   noThrow(value?: boolean): RequestBuilder;
   /**
-   * Do not throw if a non-2xx status code is received
-   * except for these excluded provided status codes.
+   * Do not throw when one of the provided status codes is received;
+   * other non-2xx status codes throw.
    *
    * This overload may be especially useful when wanting to ignore
    * 404 status codes and have it return undefined instead. For example:
@@ -486,11 +486,10 @@ export class RequestBuilder implements PromiseLike<RequestResponse> {
    * Multiple `.beforeRequest(...)` calls compose: each registered callback runs
    * in the order it was added, with the builder produced by the previous one.
    *
-   * The builder passed to the callback is in a special "passthrough" mode so
-   * its `.then(...)` resolves with the builder itself (instead of fetching) —
-   * this is what makes `return builder.header(...)` from an `async` function
-   * safe. If you construct a fresh `new RequestBuilder()` inside the callback,
-   * return it as `{ requestBuilder: ... }` to avoid accidental fetching.
+   * The builder passed to the callback is wrapped in a Proxy that hides its
+   * `.then`, so `return builder.header(...)` from an `async` callback isn't
+   * unwrapped as a thenable (which would otherwise trigger a fetch). Methods
+   * returning a new builder return another such wrapped Proxy.
    */
   beforeRequest(callback: BeforeRequestCallback): RequestBuilder {
     return this.#newWithState((state) => {
@@ -698,7 +697,7 @@ export class RequestResponse {
     return this.#response.url;
   }
 
-  /** Aborts  */
+  /** Aborts the request. */
   abort(reason?: unknown) {
     this.#abortController.controller.abort(reason);
     this.#finishProgress?.();
@@ -731,7 +730,7 @@ export class RequestResponse {
   }
 
   /**
-   * Respose body as an array buffer.
+   * Response body as an array buffer.
    *
    * Note: Returns `undefined` when `.noThrow(404)` and status code is 404.
    */
@@ -746,7 +745,7 @@ export class RequestResponse {
   }
 
   /**
-   * Response body as a blog.
+   * Response body as a blob.
    *
    * Note: Returns `undefined` when `.noThrow(404)` and status code is 404.
    */
@@ -761,7 +760,7 @@ export class RequestResponse {
   }
 
   /**
-   * Response body as a form data.
+   * Response body as form data.
    *
    * Note: Returns `undefined` when `.noThrow(404)` and status code is 404.
    */
@@ -776,7 +775,7 @@ export class RequestResponse {
   }
 
   /**
-   * Respose body as JSON.
+   * Response body as JSON.
    *
    * Note: Returns `undefined` when `.noThrow(404)` and status code is 404.
    */
@@ -791,7 +790,7 @@ export class RequestResponse {
   }
 
   /**
-   * Respose body as text.
+   * Response body as text.
    *
    * Note: Returns `undefined` when `.noThrow(404)` and status code is 404.
    */
