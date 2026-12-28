@@ -1,4 +1,4 @@
-import { assertEquals } from "@std/assert";
+import { assertEquals, assertRejects } from "@std/assert";
 import { renderTextItems, stripAnsiCodes } from "@david/console-static-text";
 import { humanDownloadSize, ProgressBar, renderProgressBar } from "./progress.ts";
 import { setNotTtyForTesting } from "./utils.ts";
@@ -244,4 +244,51 @@ Deno.test("non-tty progress bar avoids trailing spaces and duplicate noClear log
   });
   pb4.finish();
   assertEquals(logs, [["Downloading"], ["items"], ["Syncing files"]]);
+});
+
+Deno.test("ProgressBar.with awaits PromiseLike thenables before calling finish", async () => {
+  setNotTtyForTesting();
+  const pb = new ProgressBar(() => {}, { prefix: "Work" });
+  let finishCalls = 0;
+  const origFinish = pb.finish.bind(pb);
+  pb.finish = () => {
+    finishCalls++;
+    origFinish();
+  };
+
+  let resolveThenable!: (val: number) => void;
+  const inner = new Promise<number>((resolve) => {
+    resolveThenable = resolve;
+  });
+  const thenable: PromiseLike<number> = {
+    then(onfulfilled, onrejected) {
+      return inner.then(onfulfilled, onrejected);
+    },
+  };
+
+  const p = pb.with(() => thenable);
+  assertEquals(finishCalls, 0);
+  resolveThenable(42);
+  assertEquals(await p, 42);
+  assertEquals(finishCalls, 1);
+
+  // rejected thenable and synchronously throwing then() still finish the progress bar
+  const pbReject = new ProgressBar(() => {}, { prefix: "Work" });
+  let rejectFinishCalls = 0;
+  const origRejectFinish = pbReject.finish.bind(pbReject);
+  pbReject.finish = () => {
+    rejectFinishCalls++;
+    origRejectFinish();
+  };
+  await assertRejects(
+    () =>
+      pbReject.with(() => ({
+        then() {
+          throw new Error("boom");
+        },
+      })),
+    Error,
+    "boom",
+  );
+  assertEquals(rejectFinishCalls, 1);
 });

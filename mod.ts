@@ -22,7 +22,7 @@ import {
   templateRaw,
   TreeBox,
 } from "@david/shell/internal";
-import { type DelayIterator, delayToIterator, formatMillis } from "./src/common.ts";
+import { type DelayIterator, delayToIterator, formatMillis, isPromiseLike } from "./src/common.ts";
 import {
   alert,
   type AlertOptions,
@@ -42,7 +42,7 @@ import {
   type SelectionItem,
   type SelectOptions,
 } from "./src/console/mod.ts";
-import { styleText } from "./src/console/styleText.ts";
+import { hasColors, styleText } from "./src/console/styleText.ts";
 import { stripAnsiCodes } from "@david/console-static-text";
 
 import { Path } from "@david/path";
@@ -324,6 +324,7 @@ export interface $BuiltInProperties<TExtras extends ExtrasObject = {}> {
    * ```
    * @param action - Action to run and potentially get the result for.
    */
+  logGroup<TResult>(action: () => PromiseLike<TResult>): Promise<TResult>;
   logGroup<TResult>(action: () => TResult): TResult;
   /**
    * Causes all `$.log` and like functions to be logged with indentation and a label.
@@ -336,6 +337,7 @@ export interface $BuiltInProperties<TExtras extends ExtrasObject = {}> {
    * @param label Title message to log for this level.
    * @param action Action to run and potentially get the result for.
    */
+  logGroup<TResult>(label: string, action: () => PromiseLike<TResult>): Promise<TResult>;
   logGroup<TResult>(label: string, action: () => TResult): TResult;
   /**
    * Causes all `$.log` and like functions to be logged with indentation.
@@ -656,6 +658,8 @@ async function withRetries<TReturn>(
   opts: RetryOptions<TReturn>,
 ) {
   const delayIterator = delayToIterator(opts.delay);
+  let lastErr: unknown;
+  let hasErr = false;
   for (let i = 0; i < opts.count; i++) {
     if (i > 0) {
       const nextDelay = delayIterator.next();
@@ -670,12 +674,19 @@ async function withRetries<TReturn>(
     try {
       return await opts.action();
     } catch (err) {
-      // don't bother with indentation here
-      errorLogger(err);
+      lastErr = err;
+      hasErr = true;
+      if (!opts.quiet) {
+        // don't bother with indentation here
+        errorLogger(err);
+      }
     }
   }
 
-  throw new Error(`Failed after ${opts.count} attempts.`);
+  throw new Error(
+    `Failed after ${opts.count} attempts.`,
+    hasErr ? { cause: lastErr } : undefined,
+  );
 }
 
 /** @internal */
@@ -687,6 +698,7 @@ interface $State<TExtras extends ExtrasObject> {
   infoLogger: LoggerTreeBox;
   warnLogger: LoggerTreeBox;
   errorLogger: LoggerTreeBox;
+  printCommandLogger: TreeBox<((cmd: string) => void) | undefined>;
   indentLevel: Box<number>;
   extras: TExtras | undefined;
 }
@@ -703,6 +715,7 @@ function buildInitial$State<TExtras extends ExtrasObject>(
     warnLogger: new LoggerTreeBox(console.error),
     // deno-lint-ignore no-console
     errorLogger: new LoggerTreeBox(console.error),
+    printCommandLogger: new TreeBox<((cmd: string) => void) | undefined>(undefined),
     indentLevel: new Box(0),
     extras: opts.extras,
   };
@@ -738,11 +751,11 @@ const helperObject = {
   },
   dedent: outdent,
   sleep,
-  which(commandName: string) {
-    return which(commandName, whichRealEnv);
+  which(commandName: string, environment?: Parameters<Which>[1]): ReturnType<Which> {
+    return which(commandName, environment ?? whichRealEnv);
   },
-  whichSync(commandName: string) {
-    return whichSync(commandName, whichRealEnv);
+  whichSync(commandName: string, environment?: Parameters<WhichSync>[1]): ReturnType<WhichSync> {
+    return whichSync(commandName, environment ?? whichRealEnv);
   },
 };
 
@@ -772,10 +785,17 @@ function build$FromState<TExtras extends ExtrasObject = {}>(state: $State<TExtra
       state.indentLevel.value = value;
     },
   };
+  const createCommandBuilder = (textState: ReturnType<typeof template>) => {
+    const builder = state.commandBuilder.getValue()[setCommandTextStateSymbol](textState);
+    const printCommandLogger = state.printCommandLogger.getValue();
+    if (printCommandLogger != null) {
+      builder.setPrintCommandLogger(printCommandLogger);
+    }
+    return builder;
+  };
   const result = Object.assign(
     (strings: TemplateStringsArray, ...exprs: TemplateExpr[]) => {
-      const textState = template(strings, exprs);
-      return state.commandBuilder.getValue()[setCommandTextStateSymbol](textState);
+      return createCommandBuilder(template(strings, exprs));
     },
     helperObject,
     logDepthObj,
@@ -787,6 +807,9 @@ function build$FromState<TExtras extends ExtrasObject = {}>(state: $State<TExtra
           errorLogger: state.errorLogger.createChild(),
           infoLogger: state.infoLogger.createChild(),
           warnLogger: state.warnLogger.createChild(),
+          printCommandLogger: opts.commandBuilder instanceof CommandBuilder
+            ? new TreeBox<((cmd: string) => void) | undefined>(undefined)
+            : state.printCommandLogger.createChild(),
           indentLevel: state.indentLevel,
           extras: {
             ...state.extras,
@@ -839,12 +862,12 @@ function build$FromState<TExtras extends ExtrasObject = {}>(state: $State<TExtra
         state.indentLevel.value++;
         const action = label != null ? maybeAction : labelOrAction as (() => TResult);
         if (action != null) {
-          let wasPromise = false;
+          let wasAsync = false;
           try {
             const result = action();
-            if (result instanceof Promise) {
-              wasPromise = true;
-              return result.finally(() => {
+            if (isPromiseLike(result)) {
+              wasAsync = true;
+              return Promise.resolve(result).finally(() => {
                 if (state.indentLevel.value > 0) {
                   state.indentLevel.value--;
                 }
@@ -853,7 +876,7 @@ function build$FromState<TExtras extends ExtrasObject = {}>(state: $State<TExtra
               return result;
             }
           } finally {
-            if (!wasPromise) {
+            if (!wasAsync) {
               if (state.indentLevel.value > 0) {
                 state.indentLevel.value--;
               }
@@ -910,13 +933,9 @@ function build$FromState<TExtras extends ExtrasObject = {}>(state: $State<TExtra
       },
       setErrorLogger(logger: (...args: any[]) => void) {
         state.errorLogger.setValue(logger);
-
-        // also update the logger used for the print command
-        const commandBuilder = state.commandBuilder.getValue();
-        commandBuilder.setPrintCommandLogger(
+        state.printCommandLogger.setValue(
           (cmd) => logger(styleText("white", ">"), styleText("blue", cmd)),
         );
-        state.commandBuilder.setValue(commandBuilder);
       },
       setPrintCommand(value: boolean) {
         const commandBuilder = state.commandBuilder.getValue().printCommand(value);
@@ -937,8 +956,7 @@ function build$FromState<TExtras extends ExtrasObject = {}>(state: $State<TExtra
         return state.requestBuilder.url(url);
       },
       raw(strings: TemplateStringsArray, ...exprs: any[]) {
-        const textState = templateRaw(strings, exprs);
-        return state.commandBuilder.getValue()[setCommandTextStateSymbol](textState);
+        return createCommandBuilder(templateRaw(strings, exprs));
       },
       rawArg,
       withRetries<TReturn>(opts: RetryOptions<TReturn>): Promise<TReturn> {
@@ -946,7 +964,13 @@ function build$FromState<TExtras extends ExtrasObject = {}>(state: $State<TExtra
       },
       all(values: readonly unknown[], transform?: (builder: CommandBuilder) => unknown) {
         const items = Array.from(values);
-        const count = Math.max(1, items.length);
+        let commandCount = 0;
+        for (const value of items) {
+          if (value instanceof CommandBuilder) {
+            commandCount++;
+          }
+        }
+        const count = Math.max(1, commandCount);
         const maxLines = ({ size }: { size: { rows: number } | undefined }) =>
           Math.max(3, Math.floor(((size?.rows ?? 24) * 0.9) / count));
         return Promise.all(
@@ -972,10 +996,10 @@ function build$FromState<TExtras extends ExtrasObject = {}>(state: $State<TExtra
     // this should be smarter to better emulate how console.log/error work
     const combinedText = data.map((d) => {
       const typeofD = typeof d;
-      if (typeofD !== "object" && typeofD !== "undefined") {
+      if (typeofD !== "object" && typeofD !== "undefined" && typeofD !== "symbol") {
         return d;
       } else {
-        return nodeInspect(d, { colors: true });
+        return nodeInspect(d, { colors: hasColors() });
       }
     }).join(" ");
     if (state.indentLevel.value === 0) {

@@ -22,10 +22,13 @@ Deno.test("should get delay iterator", () => {
 Deno.test("should format milliseconds", () => {
   assertEquals(formatMillis(10), "10 milliseconds");
   assertEquals(formatMillis(1), "1 millisecond");
+  assertEquals(formatMillis(1.001), "1 millisecond");
   assertEquals(formatMillis(1000), "1 second");
+  assertEquals(formatMillis(1004), "1 second");
   assertEquals(formatMillis(2000), "2 seconds");
   assertEquals(formatMillis(1500), "1.5 seconds");
   assertEquals(formatMillis(60_000), "1 minute");
+  assertEquals(formatMillis(60_100), "1 minute");
   assertEquals(formatMillis(61_000), "1.02 minutes");
   assertEquals(formatMillis(92_000), "1.53 minutes");
 });

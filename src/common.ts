@@ -28,15 +28,22 @@ export function delayToIterator(delay: Delay | DelayIterator): DelayIterator {
   };
 }
 
+export function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
+  return value != null
+    && (typeof value === "object" || typeof value === "function")
+    && typeof (value as PromiseLike<unknown>).then === "function";
+}
+
 export function formatMillis(ms: number): string {
   if (ms < 1000) {
-    return `${formatValue(ms)} millisecond${ms === 1 ? "" : "s"}`;
+    const formatted = formatValue(ms);
+    return `${formatted} ${pluralize("millisecond", formatted)}`;
   } else if (ms < 60 * 1000) {
-    const s = ms / 1000;
-    return `${formatValue(s)} ${pluralize("second", s)}`;
+    const formatted = formatValue(ms / 1000);
+    return `${formatted} ${pluralize("second", formatted)}`;
   } else {
-    const mins = ms / 60 / 1000;
-    return `${formatValue(mins)} ${pluralize("minute", mins)}`;
+    const formatted = formatValue(ms / 60 / 1000);
+    return `${formatted} ${pluralize("minute", formatted)}`;
   }
 
   function formatValue(value: number) {
@@ -50,8 +57,8 @@ export function formatMillis(ms: number): string {
     }
   }
 
-  function pluralize(text: string, value: number) {
-    const suffix = value === 1 ? "" : "s";
+  function pluralize(text: string, formattedValue: string) {
+    const suffix = formattedValue === "1" ? "" : "s";
     return text + suffix;
   }
 }
