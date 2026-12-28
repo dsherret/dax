@@ -1,6 +1,13 @@
 import { assertEquals, assertRejects } from "@std/assert";
-import { readKeys, undefinedOnAbort } from "./utils.ts";
-import { Keys } from "./utils.ts";
+import { renderTextItems, stripAnsiCodes, type TextItem } from "@david/console-static-text";
+import { Readable } from "node:stream";
+import { alert } from "./alert.ts";
+import { confirm, maybeConfirm } from "./confirm.ts";
+import { maybeMultiSelect, multiSelect } from "./multiSelect.ts";
+import { maybePrompt, prompt } from "./prompt.ts";
+import { maybeSelect, select } from "./select.ts";
+import { readTty, type TtyReadable, ttyStdin } from "./ttyFallback.ts";
+import { Keys, readKeys, undefinedOnAbort, withMockTtyForTesting } from "./utils.ts";
 
 function createReader() {
   return {
@@ -153,4 +160,292 @@ Deno.test("should handle multibyte characters", async () => {
   }
 
   assertEquals(result, "✅✨❗❓");
+});
+
+function createAbortableMockInput() {
+  const rawCalls: boolean[] = [];
+  const pendingReads: Array<{
+    p: Uint8Array;
+    resolve: (n: number | null) => void;
+    reject: (err: unknown) => void;
+  }> = [];
+  const readWaiters: Array<() => void> = [];
+  return {
+    rawCalls,
+    pendingReads,
+    setRaw(mode: boolean) {
+      rawCalls.push(mode);
+    },
+    waitForRead(): Promise<void> {
+      if (pendingReads.length > 0) {
+        return Promise.resolve();
+      }
+      return new Promise<void>((resolve) => readWaiters.push(resolve));
+    },
+    read(p: Uint8Array, options?: { signal?: AbortSignal }): Promise<number | null> {
+      const signal = options?.signal;
+      if (signal?.aborted) {
+        return Promise.reject(signal.reason);
+      }
+      return new Promise<number | null>((resolve, reject) => {
+        const entry = {
+          p,
+          resolve(n: number | null) {
+            signal?.removeEventListener("abort", onAbort);
+            resolve(n);
+          },
+          reject(err: unknown) {
+            signal?.removeEventListener("abort", onAbort);
+            reject(err);
+          },
+        };
+        const onAbort = () => {
+          const idx = pendingReads.indexOf(entry);
+          if (idx >= 0) pendingReads.splice(idx, 1);
+          reject(signal!.reason);
+        };
+        signal?.addEventListener("abort", onAbort, { once: true });
+        pendingReads.push(entry);
+        const waiter = readWaiters.shift();
+        waiter?.();
+      });
+    },
+    async pushBytes(bytes: Uint8Array) {
+      await this.waitForRead();
+      const next = pendingReads.shift()!;
+      const len = Math.min(bytes.length, next.p.length);
+      next.p.set(bytes.subarray(0, len));
+      next.resolve(len);
+    },
+  };
+}
+
+Deno.test("non-maybe prompts reject with signal.reason on abort instead of exiting", async () => {
+  const input = createAbortableMockInput();
+  await withMockTtyForTesting({ input, size: { columns: 80, rows: 24 } }, async () => {
+    // pre-aborted signals
+    const preAborted = new AbortController();
+    const preReason = new DOMException("timed out", "TimeoutError");
+    preAborted.abort(preReason);
+
+    await assertRejects(() => alert("Alert", { signal: preAborted.signal }), DOMException, "timed out");
+    await assertRejects(() => confirm("Confirm?", { signal: preAborted.signal }), DOMException, "timed out");
+    await assertRejects(() => prompt("Prompt?", { signal: preAborted.signal }), DOMException, "timed out");
+    await assertRejects(
+      () => select({ message: "Select?", options: ["a", "b"], signal: preAborted.signal }),
+      DOMException,
+      "timed out",
+    );
+    await assertRejects(
+      () => multiSelect({ message: "Multi?", options: ["a", "b"], signal: preAborted.signal }),
+      DOMException,
+      "timed out",
+    );
+
+    // pre-aborted signals on maybe* variants resolve to undefined
+    assertEquals(await maybeConfirm("Confirm?", { signal: preAborted.signal }), undefined);
+    assertEquals(await maybePrompt("Prompt?", { signal: preAborted.signal }), undefined);
+    assertEquals(await maybeSelect({ message: "Select?", options: ["a", "b"], signal: preAborted.signal }), undefined);
+    assertEquals(
+      await maybeMultiSelect({ message: "Multi?", options: ["a", "b"], signal: preAborted.signal }),
+      undefined,
+    );
+
+    // mid-prompt abort on non-maybe variants rejects with signal.reason
+    for (
+      const run of [
+        (signal: AbortSignal) => alert("Alert", { signal }),
+        (signal: AbortSignal) => confirm("Confirm?", { signal }),
+        (signal: AbortSignal) => prompt("Prompt?", { signal }),
+        (signal: AbortSignal) => select({ message: "Select?", options: ["a", "b"], signal }),
+        (signal: AbortSignal) => multiSelect({ message: "Multi?", options: ["a", "b"], signal }),
+      ]
+    ) {
+      const ac = new AbortController();
+      const reason = new Error("aborted mid-prompt");
+      const p = run(ac.signal);
+      await input.waitForRead();
+      ac.abort(reason);
+      const caught = await assertRejects(() => p, Error, "aborted mid-prompt");
+      assertEquals(caught, reason);
+    }
+
+    // maybe* variants resolve to undefined on abort
+    for (
+      const run of [
+        (signal: AbortSignal) => maybeConfirm("Confirm?", { signal }),
+        (signal: AbortSignal) => maybePrompt("Prompt?", { signal }),
+        (signal: AbortSignal) => maybeSelect({ message: "Select?", options: ["a", "b"], signal }),
+        (signal: AbortSignal) => maybeMultiSelect({ message: "Multi?", options: ["a", "b"], signal }),
+      ]
+    ) {
+      const ac = new AbortController();
+      const p = run(ac.signal);
+      await input.waitForRead();
+      ac.abort(new Error("cancelled"));
+      assertEquals(await p, undefined);
+    }
+  });
+});
+
+Deno.test("queued prompt aborts immediately without flashing UI or letting later prompt cut in", async () => {
+  const input = createAbortableMockInput();
+  const loggedOnce: TextItem[][] = [];
+  await withMockTtyForTesting(
+    {
+      input,
+      size: { columns: 80, rows: 24 },
+      onLogOnce(items) {
+        loggedOnce.push(items);
+      },
+    },
+    async () => {
+      const ac2 = new AbortController();
+      const p1 = prompt("First");
+      const p2 = prompt("Second", { signal: ac2.signal, noClear: true });
+      const p3 = prompt("Third");
+
+      // wait for p1 to enter readKeys
+      await input.waitForRead();
+      assertEquals(input.pendingReads.length, 1);
+      assertEquals(input.rawCalls, [true]);
+
+      // abort p2 while p1 is active: p2 rejects immediately without touching raw mode or noClear
+      ac2.abort(new Error("p2 cancelled"));
+      await assertRejects(() => p2, Error, "p2 cancelled");
+      assertEquals(loggedOnce.length, 0);
+      assertEquals(input.pendingReads.length, 1);
+      assertEquals(input.rawCalls, [true]);
+
+      // finish p1: p3 should now start cleanly
+      await input.pushBytes(new Uint8Array([13]));
+      assertEquals(await p1, "");
+
+      // wait for p3 to enter readKeys
+      await input.waitForRead();
+      assertEquals(input.pendingReads.length, 1);
+      await input.pushBytes(new TextEncoder().encode("ok"));
+      await input.pushBytes(new Uint8Array([13]));
+      assertEquals(await p3, "ok");
+      assertEquals(input.rawCalls, [true, false, true, false]);
+    },
+  );
+});
+
+Deno.test("prompt with mask lastVisible and noClear masks final char on abort", async () => {
+  const input = createAbortableMockInput();
+  const loggedOnce: string[] = [];
+  await withMockTtyForTesting(
+    {
+      input,
+      size: { columns: 80, rows: 24 },
+      onLogOnce(items, size) {
+        loggedOnce.push(stripAnsiCodes(renderTextItems(items, size) ?? ""));
+      },
+    },
+    async () => {
+      const ac = new AbortController();
+      const p = maybePrompt("Password?", {
+        mask: { lastVisible: true },
+        noClear: true,
+        signal: ac.signal,
+      });
+      await input.pushBytes(new TextEncoder().encode("secret"));
+      await input.waitForRead();
+      ac.abort(new Error("timeout"));
+      assertEquals(await p, undefined);
+      assertEquals(loggedOnce, ["Password? ******"]);
+    },
+  );
+});
+
+Deno.test("readTty unrefs/pauses on cleanup, preserves unshifted bytes, and handles ended/aborted streams", async () => {
+  // ttyStdin.read returns a rejected promise (not a sync throw) when pre-aborted
+  {
+    const ac = new AbortController();
+    const reason = new Error("pre-aborted");
+    ac.abort(reason);
+    const p = ttyStdin.read(new Uint8Array(4), { signal: ac.signal });
+    const caught = await assertRejects(() => p, Error, "pre-aborted");
+    assertEquals(caught, reason);
+  }
+
+  function makeMockTtyStream() {
+    const r = new Readable({ read() {} });
+    const events: string[] = [];
+    const origPause = r.pause.bind(r);
+    const mock = Object.assign(r, {
+      pause() {
+        events.push("pause");
+        return origPause();
+      },
+      ref() {
+        events.push("ref");
+        return mock;
+      },
+      unref() {
+        events.push("unref");
+        return mock;
+      },
+    }) as unknown as TtyReadable & Readable & { events: string[] };
+    mock.events = events;
+    return mock;
+  }
+
+  // reads chunk, unshifts remainder, and calls ref -> pause -> unref
+  {
+    const stream = makeMockTtyStream();
+    stream.push(new Uint8Array([1, 2, 3, 4, 5]));
+    const buf1 = new Uint8Array(2);
+    assertEquals(await readTty(stream, buf1), 2);
+    assertEquals(buf1, new Uint8Array([1, 2]));
+    assertEquals(stream.events, ["ref", "pause", "unref"]);
+
+    const buf2 = new Uint8Array(8);
+    assertEquals(await readTty(stream, buf2), 3);
+    assertEquals(buf2.subarray(0, 3), new Uint8Array([3, 4, 5]));
+    assertEquals(stream.events, ["ref", "pause", "unref", "ref", "pause", "unref"]);
+  }
+
+  // abort detaches and unrefs
+  {
+    const stream = makeMockTtyStream();
+    const ac = new AbortController();
+    const p = readTty(stream, new Uint8Array(4), ac.signal);
+    ac.abort(new Error("stop"));
+    await assertRejects(() => p, Error, "stop");
+    assertEquals(stream.events, ["ref", "pause", "unref"]);
+  }
+
+  // already ended stream resolves null immediately without touching ref/unref
+  {
+    const stream = makeMockTtyStream();
+    stream.push(null);
+    // drain EOF so readableEnded becomes true
+    assertEquals(await readTty(stream, new Uint8Array(4)), null);
+    assertEquals(stream.readableEnded, true);
+    const eventsAfterEof = [...stream.events];
+    assertEquals(await readTty(stream, new Uint8Array(4)), null);
+    assertEquals(stream.events, eventsAfterEof);
+  }
+
+  // destroyed stream resolves null immediately and mid-read close resolves null
+  {
+    const stream = makeMockTtyStream();
+    const p = readTty(stream, new Uint8Array(4));
+    stream.destroy();
+    assertEquals(await p, null);
+    assertEquals(stream.events, ["ref", "pause", "unref"]);
+    assertEquals(await readTty(stream, new Uint8Array(4)), null);
+    assertEquals(stream.events, ["ref", "pause", "unref"]);
+  }
+
+  // error event rejects and runs pause/unref cleanup
+  {
+    const stream = makeMockTtyStream();
+    const p = readTty(stream, new Uint8Array(4));
+    stream.emit("error", new Error("tty read failed"));
+    await assertRejects(() => p, Error, "tty read failed");
+    assertEquals(stream.events, ["ref", "pause", "unref"]);
+  }
 });

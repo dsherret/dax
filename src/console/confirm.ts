@@ -26,21 +26,12 @@ export interface ConfirmOptions {
 }
 
 export function confirm(optsOrMessage: ConfirmOptions | string, options?: Omit<ConfirmOptions, "message">) {
-  return maybeConfirm(optsOrMessage, options).then(resultOrExit);
+  return runConfirm(resolveConfirmOptions(optsOrMessage, options)).then(resultOrExit);
 }
 
 export function maybeConfirm(optsOrMessage: ConfirmOptions | string, options?: Omit<ConfirmOptions, "message">) {
-  const opts = typeof optsOrMessage === "string" ? { message: optsOrMessage, ...options } : optsOrMessage;
-
-  return undefinedOnAbort(
-    opts.signal,
-    createSelection({
-      message: opts.message,
-      noClear: opts.noClear,
-      signal: opts.signal,
-      ...innerConfirm(opts),
-    }),
-  );
+  const opts = resolveConfirmOptions(optsOrMessage, options);
+  return undefinedOnAbort(opts.signal, runConfirm(opts));
 }
 
 export function innerConfirm(opts: ConfirmOptions): Pick<SelectionOptions<boolean | undefined>, "render" | "onKey"> {
@@ -85,6 +76,22 @@ interface DrawState {
   default: boolean | undefined;
   inputText: string;
   hasCompleted: boolean;
+}
+
+function resolveConfirmOptions(
+  optsOrMessage: ConfirmOptions | string,
+  options?: Omit<ConfirmOptions, "message">,
+): ConfirmOptions {
+  return typeof optsOrMessage === "string" ? { message: optsOrMessage, ...options } : optsOrMessage;
+}
+
+function runConfirm(opts: ConfirmOptions) {
+  return createSelection({
+    message: opts.message,
+    noClear: opts.noClear,
+    signal: opts.signal,
+    ...innerConfirm(opts),
+  });
 }
 
 function render(state: DrawState): TextItem[] {
