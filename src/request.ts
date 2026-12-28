@@ -20,7 +20,7 @@ interface RequestBuilderState {
   referrer: string | undefined;
   referrerPolicy: ReferrerPolicy | undefined;
   progressOptions: { noClear: boolean } | undefined;
-  onProgress: ((event: ProgressEvent) => void)[];
+  onProgress: ((event: RequestProgressEvent) => void)[];
   timeout: number | undefined;
   signal: AbortSignal | undefined;
   beforeRequest: BeforeRequestCallback[] | undefined;
@@ -53,7 +53,7 @@ export type BeforeRequestCallback = (
   | Promise<void>;
 
 /** Event passed to an `onProgress` callback as bytes are received. */
-export interface ProgressEvent {
+export interface RequestProgressEvent {
   /** Cumulative number of bytes received so far. */
   loaded: number;
   /** Total number of bytes expected from the `content-length` header,
@@ -449,7 +449,7 @@ export class RequestBuilder implements PromiseLike<RequestResponse> {
    * may be registered by calling this method repeatedly; each is invoked in the
    * order it was added.
    */
-  onProgress(callback: (event: ProgressEvent) => void): RequestBuilder {
+  onProgress(callback: (event: RequestProgressEvent) => void): RequestBuilder {
     return this.#newWithState((state) => {
       state.onProgress.push(callback);
     });
@@ -629,7 +629,7 @@ export class RequestResponse {
     response: Response;
     originalUrl: string;
     progressBar: ProgressBar | undefined;
-    onProgress: ((event: ProgressEvent) => void)[];
+    onProgress: ((event: RequestProgressEvent) => void)[];
     contentLength: number | undefined;
     abortController: RequestAbortController;
   }) {
@@ -1134,7 +1134,7 @@ function createTrackedBodyStream(opts: {
   upstreamBody: ReadableStream<Uint8Array>;
   abortController: RequestAbortController;
   progressBar: ProgressBar | undefined;
-  onProgress: ((event: ProgressEvent) => void)[];
+  onProgress: ((event: RequestProgressEvent) => void)[];
   contentLength: number | undefined;
 }): {
   stream: ReadableStream<Uint8Array>;
@@ -1233,7 +1233,7 @@ function createTrackedBodyStream(opts: {
         loaded += value.byteLength;
         progressBar?.increment(value.byteLength);
         if (onProgress.length > 0) {
-          const event: ProgressEvent = { loaded, total: contentLength };
+          const event: RequestProgressEvent = { loaded, total: contentLength };
           for (const callback of onProgress) {
             callback(event);
           }

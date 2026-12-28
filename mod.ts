@@ -108,7 +108,12 @@ export type {
   PromptOptions,
   SelectOptions,
 } from "./src/console/mod.ts";
-export { type BeforeRequestCallback, RequestBuilder, RequestResponse } from "./src/request.ts";
+export {
+  type BeforeRequestCallback,
+  RequestBuilder,
+  type RequestProgressEvent,
+  RequestResponse,
+} from "./src/request.ts";
 
 /**
  * Cross platform shell tools for Deno inspired by [zx](https://github.com/google/zx).

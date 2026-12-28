@@ -1,6 +1,6 @@
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import process from "node:process";
-import $, { build$, CommandBuilder, Path, PathRef } from "./mod.ts";
+import $, { build$, CommandBuilder, Path, PathRef, type RequestProgressEvent } from "./mod.ts";
 import { styleText } from "./src/console/styleText.ts";
 import { setNotTtyForTesting } from "./src/console/utils.ts";
 
@@ -284,6 +284,16 @@ Deno.test("ensure deprecated PathRef export still works", () => {
   const path = new PathRef("hello");
   assert(path instanceof Path);
   assert(path instanceof PathRef);
+});
+
+Deno.test("RequestProgressEvent type is exported from mod.ts", () => {
+  const events: RequestProgressEvent[] = [{ loaded: 0, total: undefined }, { loaded: 10, total: 20 }];
+  const handler: (event: RequestProgressEvent) => void = (event) => {
+    events.push(event);
+  };
+  const builder = $.request("https://example.com").onProgress(handler);
+  assert(builder != null);
+  assertEquals(events.length, 2);
 });
 
 Deno.test("setErrorLogger isolates parent/builder and preserves TreeBox inheritance", async () => {
