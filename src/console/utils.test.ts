@@ -78,6 +78,151 @@ Deno.test("should handle controls", async () => {
   assertEquals((await gen.next()).done, true);
 });
 
+Deno.test("should handle BS backspace, LF/CRLF, SS3 arrows, batched keys, and ignore raw controls", async () => {
+  const reader = createReader();
+  const gen = readKeys(reader, undefined);
+
+  // Windows / ctrl+h backspace (0x08) and DEL (0x7f)
+  reader.write(new Uint8Array([8]));
+  assertEquals((await gen.next()).value, Keys.Backspace);
+  reader.write(new Uint8Array([127]));
+  assertEquals((await gen.next()).value, Keys.Backspace);
+
+  // LF and CRLF each yield one Enter
+  reader.write(new Uint8Array([10]));
+  assertEquals((await gen.next()).value, Keys.Enter);
+  reader.write(new Uint8Array([13, 10]));
+  assertEquals((await gen.next()).value, Keys.Enter);
+
+  // SS3 application cursor keys
+  reader.write(new Uint8Array([27, 79, 65, 27, 79, 66]));
+  assertEquals((await gen.next()).value, Keys.Up);
+  assertEquals((await gen.next()).value, Keys.Down);
+
+  // batched CSI arrow keys in a single read
+  reader.write(new Uint8Array([27, 91, 66, 27, 91, 66]));
+  assertEquals((await gen.next()).value, Keys.Down);
+  assertEquals((await gen.next()).value, Keys.Down);
+
+  // text mixed with control chars and unrecognized CSI (Delete: ESC [ 3 ~)
+  reader.write(new Uint8Array([97, 9, 27, 91, 51, 126, 98, 13]));
+  assertEquals((await gen.next()).value, "a");
+  assertEquals((await gen.next()).value, "b");
+  assertEquals((await gen.next()).value, Keys.Enter);
+
+  // batched space with enter and arrows (for multiSelect)
+  reader.write(new Uint8Array([27, 91, 66, 32, 13]));
+  assertEquals((await gen.next()).value, Keys.Down);
+  assertEquals((await gen.next()).value, Keys.Space);
+  assertEquals((await gen.next()).value, Keys.Enter);
+
+  // multiple consecutive enters (CR+CR, LF+LF, CRLF+CRLF)
+  reader.write(new Uint8Array([13, 13]));
+  assertEquals((await gen.next()).value, Keys.Enter);
+  assertEquals((await gen.next()).value, Keys.Enter);
+  reader.write(new Uint8Array([10, 10]));
+  assertEquals((await gen.next()).value, Keys.Enter);
+  assertEquals((await gen.next()).value, Keys.Enter);
+  reader.write(new Uint8Array([13, 10, 13, 10]));
+  assertEquals((await gen.next()).value, Keys.Enter);
+  assertEquals((await gen.next()).value, Keys.Enter);
+});
+
+Deno.test("readKeys handles escape sequences, CRLF, and 4-byte UTF-8 split across 8-byte boundaries", async () => {
+  // 6 CSI arrows = 18 bytes: splits after [27,91] at byte 8 and after [27] at byte 16
+  {
+    const reader = createReader();
+    const gen = readKeys(reader, undefined);
+    reader.write(
+      new Uint8Array([
+        27,
+        91,
+        66,
+        27,
+        91,
+        66,
+        27,
+        91,
+        66,
+        27,
+        91,
+        65,
+        27,
+        91,
+        67,
+        27,
+        91,
+        68,
+      ]),
+    );
+    assertEquals((await gen.next()).value, Keys.Down);
+    assertEquals((await gen.next()).value, Keys.Down);
+    assertEquals((await gen.next()).value, Keys.Down);
+    assertEquals((await gen.next()).value, Keys.Up);
+    assertEquals((await gen.next()).value, Keys.Right);
+    assertEquals((await gen.next()).value, Keys.Left);
+  }
+
+  // CRLF split across byte 7 and byte 8 yields a single Enter
+  {
+    const reader = createReader();
+    const gen = readKeys(reader, undefined);
+    reader.write(new TextEncoder().encode("1234567\r\na"));
+    assertEquals((await gen.next()).value, "1234567");
+    assertEquals((await gen.next()).value, Keys.Enter);
+    assertEquals((await gen.next()).value, "a");
+  }
+
+  // unrecognized CSI / SS3 sequences and malformed sequences do not swallow Ctrl+C or subsequent arrows
+  {
+    const reader = createReader();
+    const gen = readKeys(reader, undefined);
+    // "hello" + Delete (ESC [ 3 ~) crosses byte 8, followed by F1 (ESC O P) and malformed CSI/SS3 before Up
+    reader.write(new Uint8Array([104, 101, 108, 108, 111, 27, 91, 51, 126, 27, 79, 80, 27, 91, 27, 91, 65]));
+    assertEquals((await gen.next()).value, "hello");
+    assertEquals((await gen.next()).value, Keys.Up);
+
+    // malformed CSI followed by Ctrl+C exits immediately
+    reader.write(new Uint8Array([27, 91, 3]));
+    assertEquals((await gen.next()).done, true);
+  }
+
+  {
+    const reader = createReader();
+    const gen = readKeys(reader, undefined);
+    // malformed SS3 followed by Ctrl+C exits immediately
+    reader.write(new Uint8Array([27, 79, 3]));
+    assertEquals((await gen.next()).done, true);
+  }
+
+  // standalone ESC in a short read does not hijack subsequent literal "[A"
+  {
+    const chunks = [new Uint8Array([27]), new TextEncoder().encode("[A")];
+    const chunkReader = {
+      read(p: Uint8Array): Promise<number | null> {
+        const next = chunks.shift();
+        if (next == null) return Promise.resolve(null);
+        p.set(next);
+        return Promise.resolve(next.length);
+      },
+    };
+    const gen = readKeys(chunkReader, undefined);
+    assertEquals((await gen.next()).value, "[A");
+  }
+
+  // 4-byte UTF-8 characters split across 8-byte buffer boundary
+  {
+    const reader = createReader();
+    const gen = readKeys(reader, undefined);
+    reader.write(new TextEncoder().encode("a🦕🦕🦕"));
+    let result = "";
+    for await (const value of gen) {
+      result += value;
+    }
+    assertEquals(result, "a🦕🦕🦕");
+  }
+});
+
 Deno.test("should handle text", async () => {
   const reader = createReader();
   const gen = readKeys(reader, undefined);

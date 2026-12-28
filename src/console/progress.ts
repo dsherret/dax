@@ -87,11 +87,9 @@ export class ProgressBar {
     if (isOutputTty) {
       return;
     }
-    let text = this.#state.prefix ?? "";
-    if (text.length > 0) {
-      text += " ";
-    }
-    text += this.#state.message ?? "";
+    const prefix = this.#state.prefix ?? "";
+    const message = this.#state.message ?? "";
+    const text = prefix.length > 0 && message.length > 0 ? `${prefix} ${message}` : prefix + message;
     if (text.length > 0) {
       this.#onLog(text);
     }
@@ -130,10 +128,12 @@ export class ProgressBar {
   finish(): void {
     if (removeProgressBar(this.#pb)) {
       this.#state.hasCompleted = true;
-      if (this.#noClear) {
+      if (this.#noClear && isOutputTty) {
         const size = maybeConsoleSize();
         const text = renderTextItems(renderProgressBar(this.#state, size), size);
-        this.#onLog(text);
+        if (text != null && text.length > 0) {
+          this.#onLog(text);
+        }
       }
     }
   }
@@ -182,43 +182,46 @@ interface RenderState {
 const tickStrings = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 export function renderProgressBar(state: RenderState, size: ConsoleSize | undefined): TextItem[] {
+  const hasPrefix = state.prefix != null && state.prefix.length > 0;
+  const hasMessage = state.message != null && state.message.length > 0;
   if (state.hasCompleted) {
     let text = "";
-    if (state.prefix != null) {
-      text += styleText("green", state.prefix);
+    if (hasPrefix) {
+      text += styleText("green", state.prefix!);
     }
-    if (state.message != null) {
+    if (hasMessage) {
       if (text.length > 0) {
         text += " ";
       }
-      text += state.message;
+      text += state.message!;
     }
     return text.length > 0 ? [text] : [];
-  } else if (state.length == null || state.length === 0) {
+  } else if (state.length == null || state.length <= 0 || !Number.isFinite(state.length)) {
     let text = styleText("green", tickStrings[Math.abs(state.tickCount) % tickStrings.length]);
-    if (state.prefix != null) {
-      text += ` ${styleText("green", state.prefix)}`;
+    if (hasPrefix) {
+      text += ` ${styleText("green", state.prefix!)}`;
     }
-    if (state.message != null) {
-      text += ` ${state.message}`;
+    if (hasMessage) {
+      text += ` ${state.message!}`;
     }
-    if (state.currentPos > 0) {
+    if (Number.isFinite(state.currentPos) && state.currentPos > 0) {
       const currentPosText = state.kind === "bytes" ? humanDownloadSize(state.currentPos) : state.currentPos.toString();
       text += ` (${currentPosText}/?)`;
     }
     return [text];
   } else {
     let firstLine = "";
-    if (state.prefix != null) {
-      firstLine += styleText("green", state.prefix);
+    if (hasPrefix) {
+      firstLine += styleText("green", state.prefix!);
     }
-    if (state.message != null) {
+    if (hasMessage) {
       if (firstLine.length > 0) {
         firstLine += " ";
       }
-      firstLine += state.message;
+      firstLine += state.message!;
     }
-    const percent = Math.min(state.currentPos / state.length, 1);
+    const rawPercent = Number.isFinite(state.currentPos) ? state.currentPos / state.length : 0;
+    const percent = Math.max(0, Math.min(rawPercent, 1));
     const currentPosText = state.kind === "bytes"
       ? humanDownloadSize(state.currentPos, state.length)
       : state.currentPos.toString();
@@ -281,9 +284,15 @@ export function isShowingProgressBars() {
 const units = ["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB", "ZiB", "YiB"];
 
 export function humanDownloadSize(byteCount: number, totalBytes?: number) {
-  const exponentBasis = totalBytes ?? byteCount;
-  const exponent = Math.min(units.length - 1, Math.floor(Math.log(exponentBasis) / Math.log(1024)));
+  const safeBytes = Number.isFinite(byteCount) && byteCount > 0 ? byteCount : 0;
+  const rawBasis = totalBytes ?? safeBytes;
+  const exponentBasis = Number.isFinite(rawBasis) && rawBasis > 0 ? rawBasis : 0;
+  const exponent = exponentBasis > 0
+    ? Math.min(units.length - 1, Math.max(0, Math.floor(Math.log(exponentBasis) / Math.log(1024))))
+    : 0;
   const unit = units[exponent];
-  const prettyBytes = (Math.floor(byteCount / Math.pow(1024, exponent) * 100) / 100).toFixed(exponent === 0 ? 0 : 2);
+  const prettyBytes = exponent === 0
+    ? Math.floor(safeBytes).toFixed(0)
+    : (Math.floor(safeBytes / Math.pow(1024, exponent) * 100) / 100).toFixed(2);
   return `${prettyBytes} ${unit}`;
 }

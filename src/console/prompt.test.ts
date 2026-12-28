@@ -69,3 +69,32 @@ Deno.test("should render mask all chars after complete and 'noClear' set", () =>
 
   assertEquals(tester.getText(), "Some question? ****");
 });
+
+Deno.test("should handle surrogate pairs on backspace and mask rendering", () => {
+  const tester = createTester(innerPrompt({
+    message: "Emoji?",
+    mask: { lastVisible: true },
+  }));
+
+  // backspace on empty input is a no-op
+  tester.onKey(Keys.Backspace);
+  assertEquals(tester.getText(), "Emoji? \u2588");
+
+  tester.onKey("🦕");
+  assertEquals(tester.getText(), "Emoji? 🦕\u2588");
+
+  tester.onKey("🎉");
+  assertEquals(tester.getText(), "Emoji? *🎉\u2588");
+
+  tester.onKey(Keys.Backspace);
+  assertEquals(tester.getText(), "Emoji? 🦕\u2588");
+  assertEquals(tester.onKey(Keys.Enter), "🦕");
+  assertEquals(tester.getText(), "Emoji? *");
+
+  const maskedAll = createTester(innerPrompt({
+    message: "Emoji?",
+    default: "🦕🦕",
+    mask: true,
+  }));
+  assertEquals(maskedAll.getText(), "Emoji? **\u2588");
+});

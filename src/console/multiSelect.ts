@@ -123,7 +123,7 @@ function runMultiSelect(opts: MultiSelectOptions) {
 }
 
 function render(state: DrawState): TextItem[] {
-  const items = [];
+  const items: TextItem[] = [];
   items.push(styleText(["bold", "blue"], state.title));
   if (state.hasCompleted) {
     if (state.items.some((i) => i.selected)) {
@@ -131,7 +131,7 @@ function render(state: DrawState): TextItem[] {
         if (item.selected) {
           items.push({
             text: ` - ${item.text}`,
-            indent: 3,
+            hangingIndent: 3,
           });
         }
       }
@@ -143,7 +143,7 @@ function render(state: DrawState): TextItem[] {
       const prefix = i === state.activeIndex ? "> " : "  ";
       items.push({
         text: `${prefix}[${item.selected ? "x" : " "}] ${item.text}`,
-        indent: 6,
+        hangingIndent: 6,
       });
     }
   }

@@ -82,7 +82,7 @@ export function innerPrompt(
             drawState.inputText += " ";
             break;
           case Keys.Backspace:
-            drawState.inputText = drawState.inputText.slice(0, -1);
+            drawState.inputText = removeLastCodePoint(drawState.inputText);
             break;
           case Keys.Enter:
             drawState.hasCompleted = true;
@@ -132,10 +132,11 @@ function render(state: DrawState): TextItem[] {
     const lastVisible = state.mask.lastVisible ?? defaultMask.lastVisible;
 
     const shouldShowLast = lastVisible && !state.hasCompleted;
-    const safeLengthMinusOne = Math.max(0, inputText.length - 1);
+    const codePoints = Array.from(inputText);
+    const safeLengthMinusOne = Math.max(0, codePoints.length - 1);
 
-    const masked = char.repeat(shouldShowLast ? safeLengthMinusOne : inputText.length);
-    const unmasked = shouldShowLast ? inputText.slice(safeLengthMinusOne) : "";
+    const masked = char.repeat(shouldShowLast ? safeLengthMinusOne : codePoints.length);
+    const unmasked = shouldShowLast && codePoints.length > 0 ? codePoints[codePoints.length - 1] : "";
 
     inputText = `${masked}${unmasked}`;
   }
@@ -146,4 +147,19 @@ function render(state: DrawState): TextItem[] {
     + inputText
     + (state.hasCompleted ? "" : "\u2588"), // (block character)
   ];
+}
+
+function removeLastCodePoint(text: string): string {
+  if (text.length === 0) {
+    return text;
+  }
+  const last = text.charCodeAt(text.length - 1);
+  // strip both code units of a surrogate pair instead of leaving a lone high surrogate
+  if (last >= 0xdc00 && last <= 0xdfff && text.length >= 2) {
+    const prev = text.charCodeAt(text.length - 2);
+    if (prev >= 0xd800 && prev <= 0xdbff) {
+      return text.slice(0, -2);
+    }
+  }
+  return text.slice(0, -1);
 }
