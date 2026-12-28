@@ -7,7 +7,7 @@ import $ from "../mod.ts";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as nodePath from "node:path";
-import { RequestBuilder, RequestResponse } from "./request.ts";
+import { RequestBuilder, RequestResponse, withProgressBarFactorySymbol } from "./request.ts";
 import { startServer } from "./test/server.deno.ts";
 
 async function withServer(action: (serverUrl: URL) => Promise<void>) {
@@ -75,6 +75,8 @@ async function withServer(action: (serverUrl: URL) => Promise<void>) {
             status: 200,
           },
         );
+      } else if (url.pathname === "/no-content") {
+        return new Response(null, { status: 204 });
       } else {
         return new Response("Not Found", { status: 404 });
       }
@@ -262,6 +264,52 @@ Deno.test("$.request", (t) => {
           assertEquals(downloadedFilePath.readTextSync(), "text".repeat(1000));
           assertEquals(downloadedFilePath.toString(), path.join(tempDir, "text-file"));
         }
+        {
+          // test append option preserves existing content
+          const appendPath = nodePath.join(tempRoot, "append.txt");
+          $.path(appendPath).writeSync("prefix:");
+          await new RequestBuilder()
+            .url(new URL("/text-file", serverUrl))
+            .pipeToPath(appendPath, { append: true });
+          assertEquals($.path(appendPath).readTextSync(), "prefix:" + "text".repeat(1000));
+        }
+        {
+          // test createNew error with progress wrapper surfaces EEXIST rather than locked-stream error
+          const existingPath = nodePath.join(tempRoot, "existing.txt");
+          $.path(existingPath).writeSync("keep");
+          const err = await assertRejects(async () => {
+            await $.request(new URL("/text-file", serverUrl))
+              .showProgress()
+              .onProgress(() => {})
+              .pipeToPath(existingPath, { createNew: true });
+          });
+          assert((err as any)?.code === "EEXIST", `expected EEXIST, got ${err}`);
+          assertEquals($.path(existingPath).readTextSync(), "keep");
+        }
+        {
+          // test pre-aborted signal in pipeToPath does not create or modify target file
+          const abortedPath = nodePath.join(tempRoot, "aborted.txt");
+          const ac = new AbortController();
+          ac.abort(new Error("stop pipe"));
+          await assertRejects(
+            () =>
+              new RequestBuilder()
+                .url(new URL("/text-file", serverUrl))
+                .pipeToPath(abortedPath, { signal: ac.signal }),
+            Error,
+            "stop pipe",
+          );
+          assertEquals($.path(abortedPath).existsSync(), false);
+        }
+        {
+          // test beforeRequest setting URL dynamically works with derived pipeToPath filename
+          const tempDir = await mkTempDir();
+          const downloaded = await new RequestBuilder()
+            .beforeRequest((b) => b.url(new URL("/text-file", serverUrl)))
+            .pipeToPath(tempDir);
+          assertEquals(downloaded.toString(), path.join(tempDir, "text-file"));
+          assertEquals(downloaded.readTextSync(), "text".repeat(1000));
+        }
       } finally {
         // restore the cwd before cleaning up temp dirs (Windows can't rm the current cwd)
         process.chdir(originDir);
@@ -410,6 +458,28 @@ Deno.test("$.request", (t) => {
       assertEquals(await request404.noThrow(404).json(), undefined);
       assertEquals(await request404.noThrow(404).formData(), undefined);
       assertEquals(await request404.noThrow(404).text(), undefined);
+
+      // 404 with progress wrapper cancels body cleanly without throwing locked-stream errors
+      let progressCalled = false;
+      assertEquals(
+        await $.request(new URL("/code/404", serverUrl))
+          .noThrow(404)
+          .showProgress()
+          .onProgress(() => {
+            progressCalled = true;
+          })
+          .json(),
+        undefined,
+      );
+      assertEquals(progressCalled, false);
+    });
+
+    step("204 no content with progress wrapper resolves without hanging", async () => {
+      const text = await $.request(new URL("/no-content", serverUrl))
+        .showProgress()
+        .onProgress(() => {})
+        .text();
+      assertEquals(text, "");
     });
 
     step("500", async () => {
@@ -682,16 +752,39 @@ Deno.test("RequestResponse - progress wrapper cancels upstream body when read er
 
 Deno.test("RequestResponse - progress wrapper cancels upstream body when downstream cancels", async () => {
   const abortController = new AbortController();
+  let upstreamCancelReason: unknown;
+  let clearTimeoutCount = 0;
+  let finishCount = 0;
   // body whose read never resolves until cancelled — mirrors a server that
   // returns headers but never sends body bytes.
   const sourceBody = new ReadableStream<Uint8Array>({
     pull() {
       return new Promise(() => {});
     },
+    cancel(reason) {
+      upstreamCancelReason = reason;
+    },
   });
   const response = new Response(sourceBody, { status: 200 });
-  const tracker = trackBodyCancel(response);
-  const requestResponse = makeRequestResponse({ response, abortController });
+  const requestResponse = new RequestResponse({
+    response,
+    originalUrl: "http://localhost/test",
+    progressBar: {
+      increment() {},
+      finish() {
+        finishCount++;
+      },
+    } as any,
+    onProgress: [() => {}],
+    contentLength: undefined,
+    abortController: {
+      controller: abortController,
+      hasCleanup: true,
+      clearTimeout() {
+        clearTimeoutCount++;
+      },
+    },
+  });
 
   const reader = requestResponse.readable.getReader();
   // start the read so the wrapper attaches to the upstream body
@@ -700,7 +793,293 @@ Deno.test("RequestResponse - progress wrapper cancels upstream body when downstr
   await reader.cancel("downstream-cancel");
   // the read should resolve as cancelled rather than hang
   await readPromise.catch(() => {});
-  assert(tracker.count() > 0, `expected upstream body.cancel() to be called on cancel, got ${tracker.count()}`);
+  assertEquals(upstreamCancelReason, "downstream-cancel");
+  assertEquals(finishCount, 1);
+  assertEquals(clearTimeoutCount, 1);
+});
+
+Deno.test("RequestResponse - progress wrapper applies backpressure and handles null body", async () => {
+  let pullCount = 0;
+  const sourceBody = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      pullCount++;
+      if (pullCount <= 3) {
+        controller.enqueue(new Uint8Array([pullCount]));
+      } else {
+        controller.close();
+      }
+    },
+  }, { highWaterMark: 0 });
+  const response = new Response(sourceBody, { status: 200 });
+  const requestResponse = makeRequestResponse({
+    response,
+    abortController: new AbortController(),
+  });
+  // constructing RequestResponse must not eagerly drain the upstream stream
+  await Promise.resolve();
+  assertEquals(pullCount, 0);
+
+  const reader = requestResponse.readable.getReader();
+  const first = await reader.read();
+  assertEquals(first.done, false);
+  assertEquals(first.value, new Uint8Array([1]));
+  assertEquals(pullCount, 1);
+  await reader.cancel();
+
+  // null body finishes progress bar and clears timeout immediately
+  let finishCount = 0;
+  let clearCount = 0;
+  const emptyRes = new RequestResponse({
+    response: new Response(null, { status: 204 }),
+    originalUrl: "http://localhost/empty",
+    progressBar: {
+      increment() {},
+      finish() {
+        finishCount++;
+      },
+    } as any,
+    onProgress: [() => {}],
+    contentLength: undefined,
+    abortController: {
+      controller: new AbortController(),
+      hasCleanup: true,
+      clearTimeout() {
+        clearCount++;
+      },
+    },
+  });
+  assertEquals(finishCount, 1);
+  assertEquals(clearCount, 1);
+  assertEquals(await emptyRes.text(), "");
+});
+
+Deno.test("RequestBuilder - clears timeout timers across readable, pipeThrough, pipeToPath errors, and abort", async () => {
+  const { symbols } = await import("@david/shell/internal");
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = ((_url: any, _init?: RequestInit) => {
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode("hello"));
+        controller.close();
+      },
+    });
+    return Promise.resolve(new Response(body, { status: 200 }));
+  }) as typeof fetch;
+
+  try {
+    // 1. symbols.readable completing normally
+    {
+      const builder = new RequestBuilder().url("http://localhost/file.txt").timeout("60s");
+      const stream: ReadableStream<Uint8Array> = (builder as any)[symbols.readable]();
+      const text = await new Response(stream).text();
+      assertEquals(text, "hello");
+    }
+
+    // 2. pipeThrough completing normally
+    {
+      const stream = await new RequestBuilder()
+        .url("http://localhost/file.txt")
+        .timeout("60s")
+        .pipeThrough(new TextDecoderStream());
+      const reader = stream.getReader();
+      let text = "";
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        text += value;
+      }
+      assertEquals(text, "hello");
+    }
+
+    // 3. pipeToPath failing on missing parent directory
+    {
+      const missingPath = nodePath.join(os.tmpdir(), `dax-nonexistent-${Date.now()}`, "sub", "file.txt");
+      await assertRejects(() =>
+        new RequestBuilder()
+          .url("http://localhost/file.txt")
+          .timeout("60s")
+          .pipeToPath(missingPath)
+      );
+    }
+
+    // 4. abort() without reading or cancelling body still clears timeout timer
+    {
+      const res = await new RequestBuilder().url("http://localhost/file.txt").timeout("60s").fetch();
+      res.abort("done");
+    }
+
+    // 5. non-2xx response with showProgress does not create a progress bar
+    {
+      let createdPb = false;
+      globalThis.fetch = () => Promise.resolve(new Response("err", { status: 500, statusText: "Fail" }));
+      const builder = new RequestBuilder()
+        .url("http://localhost/fail")
+        .timeout("60s")
+        .showProgress();
+      const withPb = builder[withProgressBarFactorySymbol](() => {
+        createdPb = true;
+        throw new Error("should not create progress bar on error response");
+      });
+      await assertRejects(() => withPb.text(), Error, "Fail");
+      assertEquals(createdPb, false);
+    }
+
+    // 6. negative content-length header is treated as undefined total
+    {
+      globalThis.fetch = () =>
+        Promise.resolve(new Response("hello", { status: 200, headers: { "content-length": "-1" } }));
+      const totals: (number | undefined)[] = [];
+      const text = await new RequestBuilder()
+        .url("http://localhost/neg")
+        .onProgress((e) => totals.push(e.total))
+        .text();
+      assertEquals(text, "hello");
+      assert(totals.length > 0);
+      for (const total of totals) {
+        assertEquals(total, undefined);
+      }
+    }
+
+    // 7. progress wrapper preserves headers for blob.type and formData()
+    {
+      globalThis.fetch = () =>
+        Promise.resolve(
+          new Response("a=1&b=2", {
+            status: 200,
+            headers: { "content-type": "application/x-www-form-urlencoded" },
+          }),
+        );
+      const form = await new RequestBuilder()
+        .url("http://localhost/form")
+        .onProgress(() => {})
+        .formData();
+      assertEquals(form.get("a"), "1");
+      assertEquals(form.get("b"), "2");
+
+      globalThis.fetch = () =>
+        Promise.resolve(
+          new Response("hello", {
+            status: 200,
+            headers: { "content-type": "text/plain;charset=utf-8" },
+          }),
+        );
+      const blob = await new RequestBuilder()
+        .url("http://localhost/blob")
+        .onProgress(() => {})
+        .blob();
+      assertEquals(blob.type, "text/plain;charset=utf-8");
+    }
+
+    // 8. symbols.readable handles 204 null body and aborts in-flight fetch on cancel
+    {
+      globalThis.fetch = () => Promise.resolve(new Response(null, { status: 204 }));
+      const builder = new RequestBuilder().url("http://localhost/empty").timeout("60s");
+      const stream: ReadableStream<Uint8Array> = (builder as any)[symbols.readable]();
+      assertEquals(await new Response(stream).text(), "");
+
+      let fetchAborted = false;
+      globalThis.fetch = (_url: any, init?: RequestInit) =>
+        new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => {
+            fetchAborted = true;
+            reject(init.signal!.reason);
+          }, { once: true });
+        });
+      const hangingBuilder = new RequestBuilder().url("http://localhost/hang").timeout("60s");
+      const hangingStream: ReadableStream<Uint8Array> = (hangingBuilder as any)[symbols.readable]();
+      await Promise.resolve();
+      await hangingStream.cancel("stop");
+      assertEquals(fetchAborted, true);
+    }
+
+    // 9. signal abort clears pending timeout timer immediately
+    {
+      const ac = new AbortController();
+      globalThis.fetch = () => Promise.resolve(new Response("ok", { status: 200 }));
+      const res = await new RequestBuilder()
+        .url("http://localhost/signal")
+        .timeout("60s")
+        .signal(ac.signal)
+        .fetch();
+      ac.abort("cancelled");
+      // body is never read, yet timeout timer was cleared when signal aborted
+      assertEquals(res.signal.aborted, true);
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+Deno.test("RequestResponse - cancelBody before/during reading and onProgress throw do not hang", async () => {
+  // cancelBody before reading
+  {
+    const res = makeRequestResponse({
+      response: new Response("hello", { status: 200 }),
+      abortController: new AbortController(),
+    });
+    await res.cancelBody();
+    const reader = res.readable.getReader();
+    const { done } = await reader.read();
+    assertEquals(done, true);
+  }
+
+  // cancelBody concurrently while a read is pending
+  {
+    let upstreamCancelled = false;
+    const sourceBody = new ReadableStream<Uint8Array>({
+      pull() {
+        return new Promise(() => {});
+      },
+      cancel() {
+        upstreamCancelled = true;
+      },
+    }, { highWaterMark: 0 });
+    const res = makeRequestResponse({
+      response: new Response(sourceBody, { status: 200 }),
+      abortController: new AbortController(),
+    });
+    const readP = res.text();
+    await Promise.resolve();
+    await res.cancelBody();
+    assertEquals(await readP, "");
+    assertEquals(upstreamCancelled, true);
+  }
+
+  // onProgress callback throwing cleans up upstream body and progress bar
+  {
+    let upstreamCancelled = false;
+    let finishCount = 0;
+    const sourceBody = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        controller.enqueue(new TextEncoder().encode("chunk"));
+      },
+      cancel() {
+        upstreamCancelled = true;
+      },
+    }, { highWaterMark: 0 });
+    const res = new RequestResponse({
+      response: new Response(sourceBody, { status: 200 }),
+      originalUrl: "http://localhost/test",
+      progressBar: {
+        increment() {},
+        finish() {
+          finishCount++;
+        },
+      } as any,
+      onProgress: [() => {
+        throw new Error("progress failure");
+      }],
+      contentLength: undefined,
+      abortController: {
+        controller: new AbortController(),
+        hasCleanup: true,
+        clearTimeout() {},
+      },
+    });
+    await assertRejects(() => res.text(), Error, "progress failure");
+    assertEquals(upstreamCancelled, true);
+    assertEquals(finishCount, 1);
+  }
 });
 
 Deno.test("RequestBuilder[symbols.readable] - cancels response body when pull errors", async () => {
