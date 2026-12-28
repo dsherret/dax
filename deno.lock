@@ -5,9 +5,9 @@
     "jsr:@david/console-static-text@~0.3.5": "0.3.5",
     "jsr:@david/path@~0.3.4": "0.3.4",
     "jsr:@david/publish-on-tag@0.2": "0.2.0",
-    "jsr:@david/shell@~0.7.2": "0.7.2",
+    "jsr:@david/shell@~0.7.4": "0.7.4",
     "jsr:@david/which-runtime@~0.2.1": "0.2.1",
-    "jsr:@david/which@~0.7.4": "0.7.4",
+    "jsr:@david/which@0.8": "0.8.0",
     "jsr:@davidbonnet/astring@1.8.6": "1.8.6",
     "jsr:@deno/dnt@0.44": "0.44.0",
     "jsr:@luca/esbuild-deno-loader@0.11.1": "0.11.1",
@@ -39,7 +39,7 @@
     "jsr:@std/json@^1.0.2": "1.1.0",
     "jsr:@std/jsonc@1.0.2": "1.0.2",
     "jsr:@std/media-types@^1.1.0": "1.1.0",
-    "jsr:@std/net@^1.0.4": "1.0.6",
+    "jsr:@std/net@^1.0.4": "1.0.7",
     "jsr:@std/path@1": "1.1.6",
     "jsr:@std/path@1.0.8": "1.0.8",
     "jsr:@std/path@1.1.0": "1.1.0",
@@ -47,13 +47,13 @@
     "jsr:@std/path@^1.1.0": "1.1.6",
     "jsr:@std/path@^1.1.6": "1.1.6",
     "jsr:@std/semver@1": "1.0.8",
-    "jsr:@std/streams@^1.0.10": "1.1.1",
+    "jsr:@std/streams@^1.0.10": "1.2.0",
     "jsr:@std/toml@1.0.8": "1.0.8",
     "jsr:@std/toml@^1.0.3": "1.0.8",
     "jsr:@std/yaml@1.0.8": "1.0.8",
     "jsr:@std/yaml@^1.0.5": "1.0.8",
     "jsr:@ts-morph/bootstrap@0.29": "0.29.0",
-    "jsr:@ts-morph/common@0.29": "0.29.0",
+    "jsr:@ts-morph/common@0.29": "0.29.1",
     "npm:@types/estree@1.0.6": "1.0.6",
     "npm:esbuild@0.20.0": "0.20.0",
     "npm:estree-walker@3.0.3": "3.0.3",
@@ -84,8 +84,8 @@
         "jsr:@std/semver"
       ]
     },
-    "@david/shell@0.7.2": {
-      "integrity": "faea8457525c58c8409c189107a67abbfff7d9f3de6b3a369ee635be474b33ee",
+    "@david/shell@0.7.4": {
+      "integrity": "af759e0edb644298b3c01fd76c62536894287acbe49ba13a0389f0fbdeacb5c6",
       "dependencies": [
         "jsr:@david/console-static-text",
         "jsr:@david/path",
@@ -95,8 +95,8 @@
         "jsr:@std/path@1"
       ]
     },
-    "@david/which@0.7.4": {
-      "integrity": "b4ed8e7f489b3689afb4b8315944211c807f91c03229e48ab888e55336c73087"
+    "@david/which@0.8.0": {
+      "integrity": "7095cce2671bcd0fb6c87a15e0b651f44d3fa876cf376bb45cf9322eaee7f3b2"
     },
     "@david/which-runtime@0.2.1": {
       "integrity": "2a304e36b1122ebfe384d45de8fe0fb2bfe54a0a5a2a596efbfc81f54a47a62d"
@@ -209,8 +209,8 @@
     "@std/media-types@1.1.0": {
       "integrity": "c9d093f0c05c3512932b330e3cc1fe1d627b301db33a4c2c2185c02471d6eaa4"
     },
-    "@std/net@1.0.6": {
-      "integrity": "110735f93e95bb9feb95790a8b1d1bf69ec0dc74f3f97a00a76ea5efea25500c"
+    "@std/net@1.0.7": {
+      "integrity": "e0b995738cfe2ed56f64591d400e55f143cff164efd690343f2deb4cf4d06d86"
     },
     "@std/path@1.0.8": {
       "integrity": "548fa456bb6a04d3c1a1e7477986b6cffbce95102d0bb447c67c4ee70e0364be"
@@ -227,8 +227,8 @@
     "@std/semver@1.0.8": {
       "integrity": "dc830e8b8b6a380c895d53fbfd1258dc253704ca57bbe1629ac65fd7830179b7"
     },
-    "@std/streams@1.1.1": {
-      "integrity": "92556d350e537e9dce527a6d08f6f15be3ff65e656079dea69d15252187c7613"
+    "@std/streams@1.2.0": {
+      "integrity": "256b934254778f2bf45f5713b934209ff29e9b4b7fd4ec095219966813758c5f"
     },
     "@std/toml@1.0.8": {
       "integrity": "eb8ae76b4cc1c6c13f2a91123675823adbec2380de75cd3748c628960d952164",
@@ -245,8 +245,8 @@
         "jsr:@ts-morph/common"
       ]
     },
-    "@ts-morph/common@0.29.0": {
-      "integrity": "14e8f44c5e4297628cf756aed071787dc026c493e36c1cc29ce49dc95e493f8f",
+    "@ts-morph/common@0.29.1": {
+      "integrity": "b46478d7908609729d6fb2c02f016d65169987606e7283ef6b7db24c30d6564f",
       "dependencies": [
         "jsr:@std/fs@1",
         "jsr:@std/path@1"
@@ -705,7 +705,7 @@
       "jsr:@david/console-static-text@~0.3.5",
       "jsr:@david/path@~0.3.4",
       "jsr:@david/publish-on-tag@0.2",
-      "jsr:@david/shell@~0.7.2",
+      "jsr:@david/shell@~0.7.4",
       "jsr:@david/which-runtime@~0.2.1",
       "jsr:@deno/dnt@0.44",
       "jsr:@std/assert@1",
