@@ -10,7 +10,7 @@
   "excludes": [
     "**/node_modules",
     "**/*-lock.json",
-    ".github/workflows/*.yml"
+    ".github/workflows/*.generated.yml"
   ],
   "plugins": [
     "npm:@dprint/typescript@0.96.1",
