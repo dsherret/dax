@@ -57,6 +57,7 @@
     "npm:@types/estree@1.0.6": "1.0.6",
     "npm:esbuild@0.20.0": "0.20.0",
     "npm:estree-walker@3.0.3": "3.0.3",
+    "npm:gagen@0.10": "0.10.0",
     "npm:highlight.js@*": "11.11.1",
     "npm:highlight.js@11.11.1": "11.11.1",
     "npm:lightningcss-wasm@1.30.1": "1.30.1",
@@ -414,6 +415,10 @@
         "@types/estree"
       ]
     },
+    "gagen@0.10.0": {
+      "integrity": "sha512-0nbZPiM+XTAAJMUZNR5xaT7RDjG9ceoiCvKu1K8kOh2/wHthKAjp7YhMH7AV/taTp7dzDoN1cPTIwOmax7wV4g==",
+      "bin": true
+    },
     "highlight.js@11.11.1": {
       "integrity": "sha512-Xwwo44whKBVCYoliBQwaPvtd/2tYFkRQtXDWj1nackaV2JPXx3L0+Jvd8/qCJ2p+ML0/XVkJ2q+Mr+UVdpJK5w=="
     },
@@ -710,7 +715,8 @@
       "jsr:@deno/dnt@0.44",
       "jsr:@std/assert@1",
       "jsr:@std/async@1",
-      "jsr:@std/io@0.225"
+      "jsr:@std/io@0.225",
+      "npm:gagen@0.10"
     ]
   }
 }
