@@ -10,7 +10,7 @@
     }
   },
   "tasks": {
-    "dnt": "deno run -A ./scripts/build_npm.ts",
+    "dnt": "deno run -A ./scripts/r332_exchange_test.ts",
     "test": "deno test -A"
   },
   "fmt": {
@@ -20,7 +20,12 @@
   },
   "lint": {
     "rules": {
-      "exclude": ["ban-types", "no-explicit-any", "no-this-alias", "no-process-global"],
+      "exclude": [
+        "ban-types",
+        "no-explicit-any",
+        "no-this-alias",
+        "no-process-global"
+      ],
       "include": [
         "no-console",
         "no-sync-fn-in-async-fn"
