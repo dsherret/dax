@@ -3,10 +3,11 @@ name: ci
 on:
   push:
     branches: [main]
-    tags:
-      - "*"
   pull_request:
     branches: [main]
+
+permissions:
+  contents: read
 
 concurrency:
   group: "${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}"
@@ -16,9 +17,6 @@ jobs:
   deno:
     name: dax-${{ matrix.os }}
     runs-on: ${{ matrix.os }}
-    permissions:
-      contents: read
-      id-token: write
     timeout-minutes: 30
     strategy:
       matrix:
@@ -46,31 +44,9 @@ jobs:
       - name: test
         run: deno test -P
 
-      - name: Get tag version
-        if: startsWith(github.ref, 'refs/tags/') && runner.os == 'Linux'
-        id: get_tag_version
-        run: echo TAG_VERSION=${GITHUB_REF/refs\/tags\//} >> $GITHUB_OUTPUT
       - uses: actions/setup-node@v6
         with:
           node-version: "24.x"
-          registry-url: "https://registry.npmjs.org"
+
       - name: npm build
-        run: deno task dnt ${{steps.get_tag_version.outputs.TAG_VERSION}}
-
-      - name: npm publish
-        if: startsWith(github.ref, 'refs/tags/') && runner.os == 'Linux'
-        run: cd npm && npm publish
-
-  jsr:
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      id-token: write
-    steps:
-      - uses: actions/checkout@v6
-      - name: Install deno
-        uses: denoland/setup-deno@v2
-        with:
-          deno-version: 2.x
-      - name: Publish to JSR on tag
-        run: deno run -A @david/publish-on-tag
+        run: deno task dnt
